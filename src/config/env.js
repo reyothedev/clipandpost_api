@@ -20,12 +20,22 @@ export const config = {
     appId: process.env.INSTAGRAM_APP_ID || process.env.META_APP_ID || '',
     appSecret: process.env.INSTAGRAM_APP_SECRET || process.env.META_APP_SECRET || '',
     configId: process.env.INSTAGRAM_CONFIG_ID || null,
+    graphApiVersion: process.env.INSTAGRAM_GRAPH_API_VERSION || 'v21.0',
     redirectUri:
       process.env.INSTAGRAM_REDIRECT_URI || `${backendUrl}/api/instagram/callback`,
     scopes:
       process.env.INSTAGRAM_SCOPES ||
       'instagram_business_basic,instagram_business_content_publish'
-  }
+  },
+  r2: {
+    accountId: process.env.R2_ACCOUNT_ID || '',
+    endpoint: process.env.R2_ENDPOINT || '',
+    bucketName: process.env.R2_BUCKET_NAME || '',
+    accessKeyId: process.env.R2_ACCESS_KEY_ID || '',
+    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY || ''
+  },
+  cronSecret: process.env.CRON_SECRET || '',
+  tokenEncryptionKey: process.env.TOKEN_ENCRYPTION_KEY || ''
 };
 
 export default config;
