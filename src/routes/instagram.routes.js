@@ -3,7 +3,8 @@ import {
   connectInstagram,
   handleOAuthCallback,
   getConnectedAccount,
-  disconnectAccount
+  disconnectAccount,
+  publishVideo
 } from '../controllers/instagram.controller.js';
 
 const router = Router();
@@ -16,6 +17,9 @@ router.get('/callback', handleOAuthCallback);
 
 // Retrieve connected account details for active session
 router.get('/account', getConnectedAccount);
+
+// Publish video to Instagram
+router.post('/publish', publishVideo);
 
 // Disconnect Instagram account
 router.post('/disconnect', disconnectAccount);

@@ -19,6 +19,7 @@ export const config = {
   instagram: {
     appId: process.env.INSTAGRAM_APP_ID || process.env.META_APP_ID || '',
     appSecret: process.env.INSTAGRAM_APP_SECRET || process.env.META_APP_SECRET || '',
+    configId: process.env.INSTAGRAM_CONFIG_ID || null,
     redirectUri:
       process.env.INSTAGRAM_REDIRECT_URI || `${backendUrl}/api/instagram/callback`,
     scopes:
