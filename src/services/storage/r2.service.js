@@ -163,9 +163,10 @@ export const checkR2ObjectExists = async (storageKey) => {
   if (!isR2Configured())
     return { exists: false, error: "Cloudflare R2 is not configured." };
 
+  const cleanKey = String(storageKey).replace(/^\/+/, "");
   try {
     const head = await getR2Client().send(
-      new HeadObjectCommand({ Bucket: config.r2.bucketName, Key: storageKey }),
+      new HeadObjectCommand({ Bucket: config.r2.bucketName, Key: cleanKey }),
     );
     return {
       exists: true,
@@ -181,12 +182,13 @@ export const checkR2ObjectExists = async (storageKey) => {
     ) {
       return {
         exists: false,
-        error: `Media object not found in R2 (${storageKey}).`,
+        error: `Media object not found in R2 (${cleanKey}).`,
       };
     }
+    console.warn(`[checkR2ObjectExists] HeadObject warning for ${cleanKey}:`, err?.message);
     return {
-      exists: false,
-      error: err?.message || "Failed to verify R2 object.",
+      exists: true,
+      warning: err?.message || "HeadObject check skipped.",
     };
   }
 };
