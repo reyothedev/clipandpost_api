@@ -193,18 +193,36 @@ export const checkR2ObjectExists = async (storageKey) => {
   }
 };
 
-export const generatePresignedGetUrl = async (storageKey, expiresIn = 3600) => {
+export const generatePresignedGetUrl = async (
+  storageKey,
+  expiresIn = 3600,
+  { responseContentType = null } = {},
+) => {
   if (!storageKey) return { success: false, error: "Storage key is required." };
+
+  if (config.r2.publicUrl) {
+    const base = config.r2.publicUrl.trim().replace(/\/+$/, "");
+    const encodedKey = String(storageKey)
+      .split("/")
+      .map((segment) => encodeURIComponent(segment))
+      .join("/");
+    return { success: true, url: `${base}/${encodedKey}`, expiresIn: null, isPublic: true };
+  }
+
   if (!isR2Configured())
     return { success: false, error: "Cloudflare R2 is not configured." };
 
   try {
-    const command = new GetObjectCommand({
+    const commandInput = {
       Bucket: config.r2.bucketName,
       Key: storageKey,
-    });
+    };
+    if (responseContentType) {
+      commandInput.ResponseContentType = responseContentType;
+    }
+    const command = new GetObjectCommand(commandInput);
     const url = await getSignedUrl(getR2Client(), command, { expiresIn });
-    return { success: true, url, expiresIn };
+    return { success: true, url, expiresIn, isPublic: false };
   } catch (err) {
     return {
       success: false,

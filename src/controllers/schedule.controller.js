@@ -5,7 +5,8 @@ import {
   fetchAllSchedules,
   setScheduleStatus,
   cancelScheduleEntryById,
-  retryScheduleEntryById
+  retryScheduleEntryById,
+  unpublishScheduleEntryById
 } from '../services/supabase/db.service.js';
 
 export const getSchedule = async (req, res, next) => {
@@ -88,6 +89,14 @@ export const manageSchedule = async (req, res, next) => {
     if (action === 'retry_entry') {
       if (!entryId) return res.status(400).json({ success: false, error: 'entryId is required.' });
       const result = await retryScheduleEntryById(entryId, req.userId);
+      return result.success
+        ? res.json({ success: true, entry: result.entry })
+        : res.status(400).json({ success: false, error: result.error });
+    }
+
+    if (action === 'unpublish_entry') {
+      if (!entryId) return res.status(400).json({ success: false, error: 'entryId is required.' });
+      const result = await unpublishScheduleEntryById(entryId, req.userId);
       return result.success
         ? res.json({ success: true, entry: result.entry })
         : res.status(400).json({ success: false, error: result.error });

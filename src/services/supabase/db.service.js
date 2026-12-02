@@ -605,3 +605,45 @@ export const retryScheduleEntryById = async (entryId, userId) => {
     .single();
   return error ? { success: false, error: error.message } : { success: true, entry: data };
 };
+
+export const unpublishScheduleEntryById = async (entryId, userId) => {
+  if (!isSupabaseConfigured()) return { success: false, error: 'Supabase is not configured.' };
+  const client = getSupabaseClient();
+  const { data: entry, error: fetchErr } = await client
+    .from('schedule_entries')
+    .select('id, schedule_id, schedules!inner(user_id)')
+    .eq('id', entryId)
+    .single();
+  if (fetchErr || !entry) return { success: false, error: 'Schedule entry not found.' };
+  if (entry.schedules.user_id !== userId) return { success: false, error: 'Unauthorized.' };
+
+  const now = new Date().toISOString();
+  const { data, error } = await client
+    .from('schedule_entries')
+    .update({
+      status: 'scheduled',
+      container_id: null,
+      instagram_media_id: null,
+      instagram_permalink: null,
+      published_at: null,
+      next_retry_at: null,
+      last_error_code: null,
+      last_error_message: null,
+      locked_at: null,
+      locked_by: null,
+      updated_at: now
+    })
+    .eq('id', entryId)
+    .select()
+    .single();
+
+  if (error) return { success: false, error: error.message };
+
+  await client
+    .from('schedules')
+    .update({ status: 'scheduled', updated_at: now })
+    .eq('id', entry.schedule_id)
+    .eq('status', 'completed');
+
+  return { success: true, entry: data };
+};

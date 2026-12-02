@@ -1,5 +1,5 @@
-import crypto from 'crypto';
-import { config } from '../config/env.js';
+import crypto from "crypto";
+import { config } from "../config/env.js";
 
 // In-memory state store for CSRF validation (with 15 min TTL)
 const stateStore = new Map();
@@ -35,13 +35,13 @@ export const isInstagramConfigured = () => {
  * @returns {string}
  */
 export const generateOAuthState = () => {
-  const randomHex = crypto.randomBytes(16).toString('hex');
+  const randomHex = crypto.randomBytes(16).toString("hex");
   const timestamp = Date.now().toString();
-  const secret = config.instagram.appSecret || 'clipandpost_oauth_secret';
+  const secret = config.instagram.appSecret || "clipandpost_oauth_secret";
   const hmac = crypto
-    .createHmac('sha256', secret)
+    .createHmac("sha256", secret)
     .update(`${randomHex}.${timestamp}`)
-    .digest('hex');
+    .digest("hex");
   return `${randomHex}.${timestamp}.${hmac}`;
 };
 
@@ -52,7 +52,7 @@ export const generateOAuthState = () => {
  * @returns {boolean}
  */
 export const validateOAuthState = (state, cookieState = null) => {
-  if (!state || typeof state !== 'string') return false;
+  if (!state || typeof state !== "string") return false;
 
   // 1. If cookieState was provided, it MUST match state
   if (cookieState) {
@@ -61,22 +61,22 @@ export const validateOAuthState = (state, cookieState = null) => {
   }
 
   // 2. Validate HMAC signature and expiration timestamp (15 minutes)
-  const parts = state.split('.');
+  const parts = state.split(".");
   if (parts.length === 3) {
     const [randomHex, timestampStr, signature] = parts;
     const timestamp = parseInt(timestampStr, 10);
     if (!isNaN(timestamp) && Date.now() - timestamp <= 15 * 60 * 1000) {
-      const secret = config.instagram.appSecret || 'clipandpost_oauth_secret';
+      const secret = config.instagram.appSecret || "clipandpost_oauth_secret";
       const expectedHmac = crypto
-        .createHmac('sha256', secret)
+        .createHmac("sha256", secret)
         .update(`${randomHex}.${timestampStr}`)
-        .digest('hex');
+        .digest("hex");
 
       try {
         if (
           crypto.timingSafeEqual(
-            Buffer.from(signature, 'hex'),
-            Buffer.from(expectedHmac, 'hex')
+            Buffer.from(signature, "hex"),
+            Buffer.from(expectedHmac, "hex"),
           )
         ) {
           return true;
@@ -116,7 +116,7 @@ export const validateOAuthState = (state, cookieState = null) => {
 export const buildAuthorizationUrl = (state) => {
   if (!isInstagramConfigured()) {
     throw new Error(
-      'Instagram App ID or App Secret is not configured in backend environment variables (INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET).'
+      "Instagram App ID or App Secret is not configured in backend environment variables (INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET).",
     );
   }
 
@@ -128,10 +128,10 @@ export const buildAuthorizationUrl = (state) => {
       client_id: appId,
       config_id: configId,
       redirect_uri: redirectUri,
-      response_type: 'code',
-      override_default_response_type: 'true',
+      response_type: "code",
+      override_default_response_type: "true",
       state,
-      prompt: 'login'
+      prompt: "login",
     });
 
     return `https://www.facebook.com/dialog/oauth?${params.toString()}`;
@@ -141,9 +141,9 @@ export const buildAuthorizationUrl = (state) => {
   const params = new URLSearchParams({
     client_id: appId,
     redirect_uri: redirectUri,
-    response_type: 'code',
+    response_type: "code",
     scope: scopes,
-    state
+    state,
   });
 
   return `https://api.instagram.com/oauth/authorize?${params.toString()}`;
@@ -158,23 +158,23 @@ export const buildAuthorizationUrl = (state) => {
  */
 export const exchangeCodeForToken = async (rawCode) => {
   if (!rawCode) {
-    throw new Error('Authorization code is required for token exchange.');
+    throw new Error("Authorization code is required for token exchange.");
   }
 
   // Instagram sometimes appends '#_' to the redirect URI query parameter
-  const code = rawCode.replace(/#_$/, '');
+  const code = rawCode.replace(/#_$/, "");
   const { appId, appSecret, configId, redirectUri } = config.instagram;
 
   // 1. If using Facebook Login for Business with config_id
   if (configId) {
-    const url = new URL('https://graph.facebook.com/v21.0/oauth/access_token');
-    url.searchParams.set('client_id', appId);
-    url.searchParams.set('client_secret', appSecret);
-    url.searchParams.set('redirect_uri', redirectUri);
-    url.searchParams.set('code', code);
+    const url = new URL("https://graph.facebook.com/v21.0/oauth/access_token");
+    url.searchParams.set("client_id", appId);
+    url.searchParams.set("client_secret", appSecret);
+    url.searchParams.set("redirect_uri", redirectUri);
+    url.searchParams.set("code", code);
 
     const response = await fetch(url.toString(), {
-      method: 'GET'
+      method: "GET",
     });
 
     const data = await response.json();
@@ -188,7 +188,7 @@ export const exchangeCodeForToken = async (rawCode) => {
 
     return {
       access_token: data.access_token,
-      token_type: data.token_type || 'bearer'
+      token_type: data.token_type || "bearer",
     };
   }
 
@@ -196,17 +196,17 @@ export const exchangeCodeForToken = async (rawCode) => {
   const formBody = new URLSearchParams({
     client_id: appId,
     client_secret: appSecret,
-    grant_type: 'authorization_code',
+    grant_type: "authorization_code",
     redirect_uri: redirectUri,
-    code
+    code,
   });
 
-  const response = await fetch('https://api.instagram.com/oauth/access_token', {
-    method: 'POST',
+  const response = await fetch("https://api.instagram.com/oauth/access_token", {
+    method: "POST",
     headers: {
-      'Content-Type': 'application/x-www-form-urlencoded'
+      "Content-Type": "application/x-www-form-urlencoded",
     },
-    body: formBody.toString()
+    body: formBody.toString(),
   });
 
   const data = await response.json();
@@ -221,7 +221,7 @@ export const exchangeCodeForToken = async (rawCode) => {
 
   return {
     access_token: data.access_token,
-    user_id: String(data.user_id)
+    user_id: String(data.user_id),
   };
 };
 
@@ -237,64 +237,67 @@ export const getLongLivedToken = async (shortLivedToken) => {
   if (configId) {
     try {
       const params = new URLSearchParams({
-        grant_type: 'fb_exchange_token',
+        grant_type: "fb_exchange_token",
         client_id: appId,
         client_secret: appSecret,
-        fb_exchange_token: shortLivedToken
+        fb_exchange_token: shortLivedToken,
       });
 
       const response = await fetch(
-        `https://graph.facebook.com/v21.0/oauth/access_token?${params.toString()}`
+        `https://graph.facebook.com/v21.0/oauth/access_token?${params.toString()}`,
       );
       const data = await response.json();
 
       if (response.ok && data.access_token) {
         return {
           access_token: data.access_token,
-          token_type: data.token_type || 'bearer',
-          expires_in: data.expires_in || 5184000 // 60 days
+          token_type: data.token_type || "bearer",
+          expires_in: data.expires_in || 5184000, // 60 days
         };
       }
     } catch (err) {
-      console.warn('[Instagram Service] Long-lived FB token exchange notice:', err.message);
+      console.warn(
+        "[Instagram Service] Long-lived FB token exchange notice:",
+        err.message,
+      );
     }
 
     return {
       access_token: shortLivedToken,
-      token_type: 'bearer',
-      expires_in: 5184000
+      token_type: "bearer",
+      expires_in: 5184000,
     };
   }
 
   // Standard Instagram Graph exchange
   const params = new URLSearchParams({
-    grant_type: 'ig_exchange_token',
+    grant_type: "ig_exchange_token",
     client_secret: appSecret,
-    access_token: shortLivedToken
+    access_token: shortLivedToken,
   });
 
   const response = await fetch(
-    `https://graph.instagram.com/access_token?${params.toString()}`
+    `https://graph.instagram.com/access_token?${params.toString()}`,
   );
 
   const data = await response.json();
 
   if (!response.ok || data.error) {
     console.warn(
-      '[Instagram Service] Long-lived token exchange notice:',
-      data.error?.message || response.statusText
+      "[Instagram Service] Long-lived token exchange notice:",
+      data.error?.message || response.statusText,
     );
     return {
       access_token: shortLivedToken,
-      token_type: 'bearer',
-      expires_in: 3600 // 1 hour default
+      token_type: "bearer",
+      expires_in: 3600, // 1 hour default
     };
   }
 
   return {
     access_token: data.access_token,
-    token_type: data.token_type || 'bearer',
-    expires_in: data.expires_in || 5184000 // 60 days in seconds
+    token_type: data.token_type || "bearer",
+    expires_in: data.expires_in || 5184000, // 60 days in seconds
   };
 };
 
@@ -312,17 +315,21 @@ export const getInstagramProfile = async (accessToken) => {
   // Strategy 1: Check assigned_instagram_accounts from Facebook Login for Business
   try {
     const assignedRes = await fetch(
-      `https://graph.facebook.com/v21.0/me/assigned_instagram_accounts?fields=id,username&access_token=${encodeURIComponent(accessToken)}`
+      `https://graph.facebook.com/v21.0/me/assigned_instagram_accounts?fields=id,username&access_token=${encodeURIComponent(accessToken)}`,
     );
     const assignedData = await assignedRes.json();
 
-    if (assignedRes.ok && Array.isArray(assignedData.data) && assignedData.data.length > 0) {
+    if (
+      assignedRes.ok &&
+      Array.isArray(assignedData.data) &&
+      assignedData.data.length > 0
+    ) {
       const igUser = assignedData.data[0];
 
       // Query account details for profile picture and name
       try {
         const detailRes = await fetch(
-          `https://graph.facebook.com/v21.0/${igUser.id}?fields=id,username,name,profile_picture_url&access_token=${encodeURIComponent(accessToken)}`
+          `https://graph.facebook.com/v21.0/${igUser.id}?fields=id,username,name,profile_picture_url&access_token=${encodeURIComponent(accessToken)}`,
         );
         const detailData = await detailRes.json();
         if (detailRes.ok && detailData.username) {
@@ -331,8 +338,8 @@ export const getInstagramProfile = async (accessToken) => {
             user_id: detailData.id,
             username: detailData.username,
             name: detailData.name || detailData.username,
-            account_type: 'BUSINESS',
-            profile_picture_url: detailData.profile_picture_url || ''
+            account_type: "BUSINESS",
+            profile_picture_url: detailData.profile_picture_url || "",
           };
         }
       } catch {
@@ -344,18 +351,21 @@ export const getInstagramProfile = async (accessToken) => {
         user_id: igUser.id,
         username: igUser.username,
         name: igUser.username,
-        account_type: 'BUSINESS',
-        profile_picture_url: ''
+        account_type: "BUSINESS",
+        profile_picture_url: "",
       };
     }
   } catch (err) {
-    console.warn('[Instagram Service] assigned_instagram_accounts check notice:', err.message);
+    console.warn(
+      "[Instagram Service] assigned_instagram_accounts check notice:",
+      err.message,
+    );
   }
 
   // Strategy 2: Check Facebook Pages with linked instagram_business_account
   try {
     const pagesRes = await fetch(
-      `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(accessToken)}`
+      `https://graph.facebook.com/v21.0/me/accounts?fields=id,name,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(accessToken)}`,
     );
     const pagesData = await pagesRes.json();
 
@@ -368,20 +378,23 @@ export const getInstagramProfile = async (accessToken) => {
             user_id: ig.id,
             username: ig.username,
             name: ig.name || page.name,
-            account_type: 'BUSINESS',
-            profile_picture_url: ig.profile_picture_url || ''
+            account_type: "BUSINESS",
+            profile_picture_url: ig.profile_picture_url || "",
           };
         }
       }
     }
   } catch (err) {
-    console.warn('[Instagram Service] Pages accounts check notice:', err.message);
+    console.warn(
+      "[Instagram Service] Pages accounts check notice:",
+      err.message,
+    );
   }
 
   // Strategy 3: Check /me with instagram_business_account
   try {
     const meRes = await fetch(
-      `https://graph.facebook.com/v21.0/me?fields=id,name,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(accessToken)}`
+      `https://graph.facebook.com/v21.0/me?fields=id,name,instagram_business_account{id,username,name,profile_picture_url}&access_token=${encodeURIComponent(accessToken)}`,
     );
     const meData = await meRes.json();
 
@@ -392,22 +405,25 @@ export const getInstagramProfile = async (accessToken) => {
         user_id: ig.id,
         username: ig.username,
         name: ig.name || meData.name,
-        account_type: 'BUSINESS',
-        profile_picture_url: ig.profile_picture_url || ''
+        account_type: "BUSINESS",
+        profile_picture_url: ig.profile_picture_url || "",
       };
     }
   } catch (err) {
-    console.warn('[Instagram Service] /me instagram_business_account notice:', err.message);
+    console.warn(
+      "[Instagram Service] /me instagram_business_account notice:",
+      err.message,
+    );
   }
 
   // Strategy 4: Direct Instagram Graph API (/me)
   const igParams = new URLSearchParams({
-    fields: 'id,user_id,username,name,account_type,profile_picture_url',
-    access_token: accessToken
+    fields: "id,user_id,username,name,account_type,profile_picture_url",
+    access_token: accessToken,
   });
 
   const response = await fetch(
-    `https://graph.instagram.com/v21.0/me?${igParams.toString()}`
+    `https://graph.instagram.com/v21.0/me?${igParams.toString()}`,
   );
 
   const data = await response.json();
@@ -417,16 +433,16 @@ export const getInstagramProfile = async (accessToken) => {
       id: data.id,
       user_id: data.user_id || data.id,
       username: data.username,
-      name: data.name || '',
-      account_type: data.account_type || 'PROFESSIONAL',
-      profile_picture_url: data.profile_picture_url || ''
+      name: data.name || "",
+      account_type: data.account_type || "PROFESSIONAL",
+      profile_picture_url: data.profile_picture_url || "",
     };
   }
 
   // If all strategies failed
   const errorMsg =
     data.error?.message ||
-    'No linked Instagram Professional account found for this Meta user. Please ensure your Instagram Creator/Business account is connected to your Meta Business Suite or Facebook Page.';
+    "No linked Instagram Professional account found for this Meta user. Please ensure your Instagram Creator/Business account is connected to your Meta Business Suite or Facebook Page.";
   throw new Error(errorMsg);
 };
 
@@ -438,13 +454,14 @@ export const getInstagramProfile = async (accessToken) => {
  */
 export const createConnectionSession = (connectionData) => {
   const sessionId = crypto.randomUUID();
-  const expiresAt = Date.now() + (connectionData.expiresInSeconds || 60 * 24 * 3600) * 1000;
+  const expiresAt =
+    Date.now() + (connectionData.expiresInSeconds || 60 * 24 * 3600) * 1000;
 
   sessionStore.set(sessionId, {
     ...connectionData,
     sessionId,
     connectedAt: new Date().toISOString(),
-    expiresAt
+    expiresAt,
   });
 
   return sessionId;
@@ -476,7 +493,7 @@ export const getConnectedAccount = (sessionId) => {
     account_type: session.account_type,
     profile_picture_url: session.profile_picture_url,
     connected_at: session.connectedAt,
-    status: 'connected'
+    status: "connected",
   };
 };
 
@@ -491,137 +508,328 @@ export const getConnectedAccount = (sessionId) => {
  * @param {{ videoUrl: string, caption?: string }} params
  * @returns {Promise<{ mediaId: string, containerId: string, permalink?: string, publishedAt: string }>}
  */
-export const publishReel = async (sessionId, { videoUrl, caption = '' }) => {
+// export const publishReel = async (sessionId, { videoUrl, caption = '' }) => {
+//   if (!sessionId) {
+//     throw new Error('Missing session ID. Please connect your Instagram account first.');
+//   }
+
+//   const session = sessionStore.get(sessionId);
+//   if (!session || !session.access_token || !session.instagram_user_id) {
+//     throw new Error('No active Instagram connection found. Please connect your account first.');
+//   }
+
+//   if (!videoUrl || !/^https?:\/\/.+/i.test(videoUrl.trim())) {
+//     throw new Error('A valid, publicly accessible HTTP/HTTPS video URL is required.');
+//   }
+
+//   const { access_token: accessToken, instagram_user_id: igUserId } = session;
+
+//   // Step 1: Initialize Reel Container
+//   const containerParams = new URLSearchParams({
+//     media_type: 'REELS',
+//     video_url: videoUrl.trim(),
+//     caption: caption || '',
+//     share_to_feed: 'true',
+//     access_token: accessToken
+//   });
+
+//   const createContainerRes = await fetch(
+//     `https://graph.facebook.com/v21.0/${igUserId}/media`,
+//     {
+//       method: 'POST',
+//       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+//       body: containerParams.toString()
+//     }
+//   );
+
+//   const containerData = await createContainerRes.json();
+
+//   if (!createContainerRes.ok || containerData.error || !containerData.id) {
+//     const errorMsg =
+//       containerData.error?.message ||
+//       containerData.error?.error_user_msg ||
+//       `Failed to initialize media container on Instagram (Status ${createContainerRes.status})`;
+//     throw new Error(errorMsg);
+//   }
+
+//   const containerId = containerData.id;
+
+//   // Step 2: Poll Container Status until FINISHED
+//   let isReady = false;
+//   let attempts = 0;
+//   const maxAttempts = 35; // 35 * 2.5s = ~87 seconds
+//   const delayMs = 2500;
+
+//   while (!isReady && attempts < maxAttempts) {
+//     await new Promise((resolve) => setTimeout(resolve, delayMs));
+//     attempts++;
+
+//     const statusRes = await fetch(
+//       `https://graph.facebook.com/v21.0/${containerId}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`
+//     );
+//     const statusData = await statusRes.json();
+
+//     if (statusRes.ok && statusData.status_code) {
+//       if (statusData.status_code === 'FINISHED') {
+//         isReady = true;
+//         break;
+//       }
+//       if (statusData.status_code === 'ERROR') {
+//         throw new Error(
+//           statusData.status ||
+//           statusData.error_message ||
+//           'Instagram rejected the video file during processing. Ensure the video is MP4/MOV with H.264 video and AAC audio between 3 to 90 seconds.'
+//         );
+//       }
+//       if (statusData.status_code === 'EXPIRED') {
+//         throw new Error('Media container expired on Instagram servers.');
+//       }
+//     }
+//   }
+
+//   if (!isReady) {
+//     throw new Error(
+//       'Instagram media processing timed out. Instagram servers took too long to download the video from the provided URL. Ensure the URL is directly accessible.'
+//     );
+//   }
+
+//   // Step 3: Publish the Container
+//   const publishParams = new URLSearchParams({
+//     creation_id: containerId,
+//     access_token: accessToken
+//   });
+
+//   const publishRes = await fetch(
+//     `https://graph.facebook.com/v21.0/${igUserId}/media_publish`,
+//     {
+//       method: 'POST',
+//       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+//       body: publishParams.toString()
+//     }
+//   );
+
+//   const publishData = await publishRes.json();
+
+//   if (!publishRes.ok || publishData.error || !publishData.id) {
+//     const errorMsg =
+//       publishData.error?.message ||
+//       publishData.error?.error_user_msg ||
+//       `Failed to publish media container to Instagram (Status ${publishRes.status})`;
+//     throw new Error(errorMsg);
+//   }
+
+//   const mediaId = publishData.id;
+
+//   // Query permalink for direct link to published Reel
+//   let permalink = null;
+//   try {
+//     const mediaRes = await fetch(
+//       `https://graph.facebook.com/v21.0/${mediaId}?fields=id,permalink&access_token=${encodeURIComponent(accessToken)}`
+//     );
+//     const mediaInfo = await mediaRes.json();
+//     if (mediaRes.ok && mediaInfo.permalink) {
+//       permalink = mediaInfo.permalink;
+//     }
+//   } catch {
+//     // Non-critical
+//   }
+
+//   return {
+//     mediaId,
+//     containerId,
+//     permalink,
+//     publishedAt: new Date().toISOString()
+//   };
+// };
+
+export const publishReel = async (sessionId, { videoUrl, caption = "" }) => {
   if (!sessionId) {
-    throw new Error('Missing session ID. Please connect your Instagram account first.');
+    throw new Error(
+      "Missing session ID. Please connect your Instagram account first.",
+    );
   }
 
   const session = sessionStore.get(sessionId);
-  if (!session || !session.access_token || !session.instagram_user_id) {
-    throw new Error('No active Instagram connection found. Please connect your account first.');
+
+  if (!session?.access_token || !session?.instagram_user_id) {
+    throw new Error(
+      "No active Instagram connection found. Please connect your account first.",
+    );
   }
 
   if (!videoUrl || !/^https?:\/\/.+/i.test(videoUrl.trim())) {
-    throw new Error('A valid, publicly accessible HTTP/HTTPS video URL is required.');
+    throw new Error(
+      "A valid, publicly accessible HTTP/HTTPS video URL is required.",
+    );
   }
 
   const { access_token: accessToken, instagram_user_id: igUserId } = session;
+  const baseUrl = `https://graph.facebook.com/v21.0`;
 
-  // Step 1: Initialize Reel Container
+  // Step 1: Create Instagram Reel container
   const containerParams = new URLSearchParams({
-    media_type: 'REELS',
+    media_type: "REELS",
     video_url: videoUrl.trim(),
-    caption: caption || '',
-    share_to_feed: 'true',
-    access_token: accessToken
+    caption,
+    share_to_feed: "true",
+    access_token: accessToken,
   });
 
-  const createContainerRes = await fetch(
-    `https://graph.facebook.com/v21.0/${igUserId}/media`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: containerParams.toString()
-    }
-  );
+  const createContainerRes = await fetch(`${baseUrl}/${igUserId}/media`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: containerParams.toString(),
+  });
 
   const containerData = await createContainerRes.json();
 
   if (!createContainerRes.ok || containerData.error || !containerData.id) {
-    const errorMsg =
-      containerData.error?.message ||
-      containerData.error?.error_user_msg ||
-      `Failed to initialize media container on Instagram (Status ${createContainerRes.status})`;
-    throw new Error(errorMsg);
+    console.error("[Instagram Container Creation Failed]", {
+      httpStatus: createContainerRes.status,
+      response: containerData,
+    });
+
+    throw new Error(
+      `Instagram container creation failed: ${JSON.stringify(containerData.error || containerData)}`,
+    );
   }
 
   const containerId = containerData.id;
 
-  // Step 2: Poll Container Status until FINISHED
+  console.log("[Instagram Container Created]", { containerId });
+
+  // Step 2: Poll Instagram processing status
   let isReady = false;
   let attempts = 0;
-  const maxAttempts = 35; // 35 * 2.5s = ~87 seconds
-  const delayMs = 2500;
+
+  const maxAttempts = 60;
+  const delayMs = 5000;
 
   while (!isReady && attempts < maxAttempts) {
     await new Promise((resolve) => setTimeout(resolve, delayMs));
     attempts++;
 
     const statusRes = await fetch(
-      `https://graph.facebook.com/v21.0/${containerId}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`
+      `${baseUrl}/${containerId}?fields=status_code,status&access_token=${encodeURIComponent(accessToken)}`,
     );
+
     const statusData = await statusRes.json();
 
-    if (statusRes.ok && statusData.status_code) {
-      if (statusData.status_code === 'FINISHED') {
+    console.log("[Instagram Container Status]", {
+      containerId,
+      attempt: attempts,
+      httpStatus: statusRes.status,
+      response: statusData,
+    });
+
+    if (!statusRes.ok || statusData.error) {
+      throw new Error(
+        `Instagram status request failed: ${JSON.stringify(statusData.error || statusData)}`,
+      );
+    }
+
+    switch (statusData.status_code) {
+      case "FINISHED":
         isReady = true;
         break;
-      }
-      if (statusData.status_code === 'ERROR') {
+
+      case "ERROR":
+        console.error("[Instagram Processing Failed]", {
+          containerId,
+          response: statusData,
+        });
+
         throw new Error(
-          statusData.status ||
-          statusData.error_message ||
-          'Instagram rejected the video file during processing. Ensure the video is MP4/MOV with H.264 video and AAC audio between 3 to 90 seconds.'
+          `Instagram media processing failed: ${JSON.stringify(statusData)}`,
         );
-      }
-      if (statusData.status_code === 'EXPIRED') {
-        throw new Error('Media container expired on Instagram servers.');
-      }
+
+      case "EXPIRED":
+        throw new Error(
+          `Instagram media container expired: ${JSON.stringify(statusData)}`,
+        );
+
+      case "IN_PROGRESS":
+      case "PUBLISHED":
+        break;
+
+      default:
+        console.warn("[Instagram Unknown Container Status]", {
+          containerId,
+          response: statusData,
+        });
+        break;
     }
   }
 
   if (!isReady) {
     throw new Error(
-      'Instagram media processing timed out. Instagram servers took too long to download the video from the provided URL. Ensure the URL is directly accessible.'
+      `Instagram media processing timed out after ${(maxAttempts * delayMs) / 1000} seconds. Container ID: ${containerId}`,
     );
   }
 
-  // Step 3: Publish the Container
+  console.log("[Instagram Container Ready]", { containerId });
+
+  // Step 3: Publish Reel
   const publishParams = new URLSearchParams({
     creation_id: containerId,
-    access_token: accessToken
+    access_token: accessToken,
   });
 
-  const publishRes = await fetch(
-    `https://graph.facebook.com/v21.0/${igUserId}/media_publish`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: publishParams.toString()
-    }
-  );
+  const publishRes = await fetch(`${baseUrl}/${igUserId}/media_publish`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    body: publishParams.toString(),
+  });
 
   const publishData = await publishRes.json();
 
   if (!publishRes.ok || publishData.error || !publishData.id) {
-    const errorMsg =
-      publishData.error?.message ||
-      publishData.error?.error_user_msg ||
-      `Failed to publish media container to Instagram (Status ${publishRes.status})`;
-    throw new Error(errorMsg);
+    console.error("[Instagram Publish Failed]", {
+      containerId,
+      httpStatus: publishRes.status,
+      response: publishData,
+    });
+
+    throw new Error(
+      `Instagram publishing failed: ${JSON.stringify(publishData.error || publishData)}`,
+    );
   }
 
   const mediaId = publishData.id;
 
-  // Query permalink for direct link to published Reel
+  console.log("[Instagram Reel Published]", {
+    containerId,
+    mediaId,
+  });
+
+  // Step 4: Retrieve published Reel permalink
   let permalink = null;
+
   try {
     const mediaRes = await fetch(
-      `https://graph.facebook.com/v21.0/${mediaId}?fields=id,permalink&access_token=${encodeURIComponent(accessToken)}`
+      `${baseUrl}/${mediaId}?fields=id,permalink&access_token=${encodeURIComponent(accessToken)}`,
     );
+
     const mediaInfo = await mediaRes.json();
+
     if (mediaRes.ok && mediaInfo.permalink) {
       permalink = mediaInfo.permalink;
+    } else {
+      console.warn("[Instagram Permalink Retrieval Failed]", mediaInfo);
     }
-  } catch {
-    // Non-critical
+  } catch (error) {
+    console.warn("[Instagram Permalink Error]", error.message);
   }
 
   return {
     mediaId,
     containerId,
     permalink,
-    publishedAt: new Date().toISOString()
+    publishedAt: new Date().toISOString(),
   };
 };
 
@@ -646,5 +854,5 @@ export default {
   createConnectionSession,
   getConnectedAccount,
   publishReel,
-  removeConnectionSession
+  removeConnectionSession,
 };

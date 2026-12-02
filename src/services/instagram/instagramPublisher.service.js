@@ -15,13 +15,29 @@ export const MAX_REEL_FILE_SIZE_BYTES = 1024 * 1024 * 1024;
 export const MAX_THUMBNAIL_SIZE_BYTES = 8 * 1024 * 1024;
 
 export class MetaPublishError extends Error {
-  constructor(message, { code = 'META_ERROR', httpStatus = 500, retryable = false, tokenExpired = false } = {}) {
+  constructor(
+    message,
+    {
+      code = 'META_ERROR',
+      httpStatus = 500,
+      retryable = false,
+      tokenExpired = false,
+      errorSubcode = null,
+      errorType = null,
+      fbtraceId = null,
+      rawError = null
+    } = {}
+  ) {
     super(message);
     this.name = 'MetaPublishError';
     this.code = String(code);
     this.httpStatus = httpStatus;
     this.retryable = retryable;
     this.tokenExpired = tokenExpired;
+    this.errorSubcode = errorSubcode;
+    this.errorType = errorType;
+    this.fbtraceId = fbtraceId;
+    this.rawError = rawError;
   }
 }
 
@@ -29,13 +45,20 @@ export const classifyMetaGraphError = (errorObj = {}, httpStatus = 500) => {
   const code = Number(errorObj.code || 0);
   const subcode = Number(errorObj.error_subcode || 0);
   const message = errorObj.error_user_msg || errorObj.message || 'Instagram API request failed.';
+  const metaDetails = {
+    errorSubcode: subcode || null,
+    errorType: errorObj.type || null,
+    fbtraceId: errorObj.fbtrace_id || null,
+    rawError: errorObj && Object.keys(errorObj).length ? errorObj : null
+  };
 
   if (code === 190 || code === 102 || subcode === 463 || subcode === 467) {
     return new MetaPublishError(message, {
       code: `META_${code}`,
       httpStatus,
       retryable: false,
-      tokenExpired: true
+      tokenExpired: true,
+      ...metaDetails
     });
   }
 
@@ -140,7 +163,12 @@ export const getContainerStatus = async ({ containerId, accessToken }) => {
   if (!response.ok || data.error) {
     throw classifyMetaGraphError(data.error || {}, response.status);
   }
-  return { statusCode: data.status_code || 'IN_PROGRESS', statusDetail: data.status || '' };
+  return {
+    statusCode: data.status_code || 'IN_PROGRESS',
+    statusDetail: data.status || '',
+    httpStatus: response.status,
+    rawResponse: data
+  };
 };
 
 export const waitForContainerReady = async ({ containerId, accessToken, maxWaitMs = 45000, pollIntervalMs = 3000 }) => {
