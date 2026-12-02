@@ -477,6 +477,19 @@ export const claimDueScheduleEntries = async (workerId, limit = 5) => {
   return data || [];
 };
 
+export const fetchProcessingEntriesWithContainers = async (limit = 5) => {
+  if (!isSupabaseConfigured()) return [];
+  const { data, error } = await getSupabaseClient()
+    .from('schedule_entries')
+    .select('*')
+    .eq('status', 'processing')
+    .not('container_id', 'is', null)
+    .order('updated_at', { ascending: true })
+    .limit(limit);
+  if (error) throw new Error(`Failed to fetch processing entries: ${error.message}`);
+  return data || [];
+};
+
 export const claimSingleScheduleEntry = async (entryId, userId, workerId) => {
   if (!isSupabaseConfigured()) return { claimed: false, error: 'Supabase is not configured.' };
   const client = getSupabaseClient();
