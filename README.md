@@ -2,7 +2,6 @@
 
 Backend Express API for **ClipAndPost**, designed for native serverless execution on **Vercel** with local standalone development support and **Supabase PostgreSQL** database foundation.
 
-
 ## Architecture Overview
 
 - **Runtime**: Node.js (ES Modules, `"type": "module"`)
