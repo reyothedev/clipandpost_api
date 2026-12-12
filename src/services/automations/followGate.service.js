@@ -318,7 +318,7 @@ export async function ensureInstagramWebhookSubscription({
 
     const version = config.instagram.graphApiVersion || 'v21.0';
     const host = config.instagram.configId ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
-    const url = `${host}/${version}/${encodeURIComponent(targetAccountId)}/subscribed_apps?subscribed_fields=comments,messages&access_token=${encodeURIComponent(token)}`;
+    const url = `${host}/${version}/${encodeURIComponent(targetAccountId)}/subscribed_apps?subscribed_fields=comments,messages,messaging_postbacks&access_token=${encodeURIComponent(token)}`;
 
     const res = await fetchImpl(url, { method: 'POST' });
     const data = await res.json().catch(() => ({}));
@@ -329,7 +329,7 @@ export async function ensureInstagramWebhookSubscription({
       return { subscribed: false, error: errMsg };
     }
 
-    console.log(`[Instagram Webhook] Subscribed account ${targetAccountId} to comments,messages.`);
+    console.log(`[Instagram Webhook] Subscribed account ${targetAccountId} to comments,messages,messaging_postbacks.`);
     return { subscribed: Boolean(data.success), error: null };
   } catch (err) {
     console.warn('[Instagram Webhook] subscribed_apps exception:', err.message);
