@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import config from '../config/env.js';
 import {
   processCommentFollowGate,
+  processKeywordDmWebhook,
   processFollowGatePostback,
 } from '../services/automations/followGateWebhook.service.js';
 
@@ -52,12 +53,17 @@ export const verifyInstagramWebhook = (req, res) => {
 
 /**
  * POST /api/webhooks/instagram
- * Verifies Meta webhook signature and dispatches Follow-to-Continue
- * comment triggers and "I'm Following" postback interactions.
+ * Verifies Meta webhook signature and dispatches Instagram comment,
+ * keyword DM, and Follow-to-Continue postback events.
  */
 export const receiveInstagramWebhook = async (req, res) => {
   const signature = req.get('x-hub-signature-256');
   if (!verifyMetaWebhookSignature(req.rawBody, signature)) {
+    console.warn('[Webhook] Rejected POST /api/webhooks/instagram: signature verification failed.', {
+      hasRawBody: Boolean(req.rawBody),
+      hasSignatureHeader: Boolean(signature),
+      hasAppSecret: Boolean(config.instagram.appSecret),
+    });
     return res.status(401).json({
       success: false,
       error: 'Invalid webhook signature.',
@@ -65,6 +71,11 @@ export const receiveInstagramWebhook = async (req, res) => {
   }
 
   const body = req.body || {};
+  console.log('[Webhook] Received POST /api/webhooks/instagram:', {
+    object: body.object,
+    entryCount: Array.isArray(body.entry) ? body.entry.length : 0,
+  });
+
   if (body.object !== 'instagram' || !Array.isArray(body.entry)) {
     return res.status(200).json({ received: true, processed: 0 });
   }
@@ -82,7 +93,7 @@ export const receiveInstagramWebhook = async (req, res) => {
               instagramAccountId,
               commentData: change.value,
             }).catch((err) => {
-              console.error('[Webhook] Follow-gate comment processing error:', err.message);
+              console.error('[Webhook] Comment processing error:', err.message);
               return { handled: false, error: err.message };
             })
           );
@@ -92,13 +103,24 @@ export const receiveInstagramWebhook = async (req, res) => {
 
     if (Array.isArray(entry?.messaging)) {
       for (const messagingEvent of entry.messaging) {
+        const targetIgAccountId = messagingEvent?.recipient?.id || instagramAccountId;
         if (messagingEvent?.postback?.payload) {
           tasks.push(
             processFollowGatePostback({
-              instagramAccountId,
+              instagramAccountId: targetIgAccountId,
               messagingEvent,
             }).catch((err) => {
-              console.error('[Webhook] Follow-gate postback processing error:', err.message);
+              console.error('[Webhook] Postback processing error:', err.message);
+              return { handled: false, error: err.message };
+            })
+          );
+        } else if (messagingEvent?.message && !messagingEvent.message.is_echo) {
+          tasks.push(
+            processKeywordDmWebhook({
+              instagramAccountId: targetIgAccountId,
+              messagingEvent,
+            }).catch((err) => {
+              console.error('[Webhook] Keyword DM processing error:', err.message);
               return { handled: false, error: err.message };
             })
           );
@@ -108,6 +130,7 @@ export const receiveInstagramWebhook = async (req, res) => {
   }
 
   const results = await Promise.all(tasks);
+  console.log('[Webhook] Processed events:', results);
   return res.status(200).json({
     received: true,
     processed: results.length,

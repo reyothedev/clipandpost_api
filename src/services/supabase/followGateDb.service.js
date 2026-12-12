@@ -69,20 +69,25 @@ export async function upsertVerificationRecord({
   return data;
 }
 
-export async function findActiveFollowGateCommentAutomations(instagramAccountId) {
-  if (!isSupabaseConfigured() || !instagramAccountId) return [];
+export async function findActiveAutomationsByTrigger(instagramAccountId, triggerType) {
+  if (!isSupabaseConfigured() || !instagramAccountId || !triggerType) return [];
   const { data, error } = await getSupabaseClient()
     .from(AUTOMATIONS_TABLE)
     .select('*')
     .eq('instagram_account_id', String(instagramAccountId))
-    .eq('trigger_type', 'comment_post')
+    .eq('trigger_type', triggerType)
     .eq('status', 'active');
 
   if (error) {
-    throw new Error(`Failed to query active comment automations: ${error.message}`);
+    throw new Error(`Failed to query active ${triggerType} automations: ${error.message}`);
   }
 
-  return (data || []).filter((row) => Boolean(row?.trigger_config?.followGate?.enabled));
+  return data || [];
+}
+
+export async function findActiveFollowGateCommentAutomations(instagramAccountId) {
+  const rows = await findActiveAutomationsByTrigger(instagramAccountId, 'comment_post');
+  return rows.filter((row) => Boolean(row?.trigger_config?.followGate?.enabled));
 }
 
 export async function getAutomationByIdForWebhook(automationId) {

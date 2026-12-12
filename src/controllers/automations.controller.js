@@ -6,7 +6,10 @@ import {
   updateAutomationRecord,
   deleteAutomationRecord,
 } from '../services/supabase/automationsDb.service.js';
-import { checkFollowGateCapability } from '../services/automations/followGate.service.js';
+import {
+  checkFollowGateCapability,
+  ensureInstagramWebhookSubscription,
+} from '../services/automations/followGate.service.js';
 
 const VALID_TRIGGERS = new Set(['keyword_dm', 'comment_post', 'story_reply']);
 const VALID_STATUSES = new Set(['draft', 'active', 'paused']);
@@ -214,6 +217,12 @@ export const createAutomation = async (req, res) => {
     };
 
     const created = await createAutomationRecord(record);
+    if (record.status === 'active') {
+      await ensureInstagramWebhookSubscription({
+        userId: req.userId,
+        igAccountId: record.instagram_account_id,
+      });
+    }
     return res.status(201).json({ success: true, automation: mapAutomationRow(created) });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -278,6 +287,12 @@ export const updateAutomation = async (req, res) => {
     }
 
     const updated = await updateAutomationRecord(req.params.id, req.userId, updates);
+    if (merged.status === 'active') {
+      await ensureInstagramWebhookSubscription({
+        userId: req.userId,
+        igAccountId: updated?.instagram_account_id || existing?.instagram_account_id,
+      });
+    }
     return res.json({ success: true, automation: mapAutomationRow(updated) });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });

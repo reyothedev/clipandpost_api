@@ -263,6 +263,80 @@ export function buildGatedSuccessPayload({ automation }) {
   return { text };
 }
 
+export function buildStandardReplyPayload({ automation }) {
+  const text =
+    String(automation?.reply_message ?? automation?.replyMessage ?? '').trim() ||
+    'Thanks for reaching out!';
+  const label = String(automation?.button_label ?? automation?.buttonLabel ?? '').trim();
+  const url = String(automation?.button_url ?? automation?.buttonUrl ?? '').trim();
+
+  if (label && url) {
+    return {
+      attachment: {
+        type: 'template',
+        payload: {
+          template_type: 'button',
+          text,
+          buttons: [
+            {
+              type: 'web_url',
+              url,
+              title: label,
+            },
+          ],
+        },
+      },
+    };
+  }
+
+  return { text };
+}
+
+/**
+ * Ensures the connected Instagram Professional account is subscribed to Meta
+ * `comments` and `messages` webhooks via `POST /{ig-user-id}/subscribed_apps`.
+ */
+export async function ensureInstagramWebhookSubscription({
+  userId,
+  igAccountId,
+  accessToken,
+  fetchImpl = fetch,
+} = {}) {
+  try {
+    let targetAccountId = igAccountId;
+    let token = accessToken;
+
+    if ((!targetAccountId || !token) && userId) {
+      const account = await getConnectedInstagramAccountWithToken(userId);
+      targetAccountId = targetAccountId || account?.instagram_user_id;
+      token = token || account?.access_token;
+    }
+
+    if (!targetAccountId || !token) {
+      return { subscribed: false, error: 'Missing Instagram account ID or access token.' };
+    }
+
+    const version = config.instagram.graphApiVersion || 'v21.0';
+    const host = config.instagram.configId ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
+    const url = `${host}/${version}/${encodeURIComponent(targetAccountId)}/subscribed_apps?subscribed_fields=comments,messages&access_token=${encodeURIComponent(token)}`;
+
+    const res = await fetchImpl(url, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+
+    if (!res.ok || data.error) {
+      const errMsg = data?.error?.message || `Meta subscribed_apps returned HTTP ${res.status}.`;
+      console.warn('[Instagram Webhook] subscribed_apps warning:', errMsg);
+      return { subscribed: false, error: errMsg };
+    }
+
+    console.log(`[Instagram Webhook] Subscribed account ${targetAccountId} to comments,messages.`);
+    return { subscribed: Boolean(data.success), error: null };
+  } catch (err) {
+    console.warn('[Instagram Webhook] subscribed_apps exception:', err.message);
+    return { subscribed: false, error: err.message };
+  }
+}
+
 export async function sendInstagramDirectMessage({
   igAccountId,
   accessToken,

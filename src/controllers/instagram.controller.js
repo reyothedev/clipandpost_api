@@ -9,6 +9,7 @@ import {
   getConnectedInstagramAccountWithToken,
   disconnectInstagramAccount,
 } from "../services/supabase/db.service.js";
+import { ensureInstagramWebhookSubscription } from "../services/automations/followGate.service.js";
 
 const parseCookies = (cookieHeader) => {
   if (!cookieHeader) return {};
@@ -183,6 +184,11 @@ export const handleOAuthCallback = async (req, res) => {
           tokenExpiresAt: new Date(
             Date.now() + (longLivedData.expires_in || 5184000) * 1000
           ).toISOString(),
+        });
+
+        await ensureInstagramWebhookSubscription({
+          igAccountId: profile.user_id,
+          accessToken: longLivedData.access_token,
         });
       } catch (dbErr) {
         console.warn("[Instagram Controller] Supabase persistence warning:", dbErr.message);
