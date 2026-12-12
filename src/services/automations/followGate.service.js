@@ -176,11 +176,13 @@ export function resolveInstagramProfileUrl(_followGate = {}, accountUsername = '
 export function buildInitialIntroPayload({ automation }) {
   const followGate = automation?.followGate || automation?.trigger_config?.followGate || {};
   const text =
+    String(automation?.reply_message ?? automation?.replyMessage ?? '').trim() ||
     String(followGate.initialMessage || '').trim() ||
-    "Here's the link you requested!";
+    'Thanks for showing interest! Your link is just one tap away. 👇';
   const buttonTitle =
+    String(automation?.button_label ?? automation?.buttonLabel ?? '').trim() ||
     String(followGate.initialButtonLabel || '').trim() ||
-    'Unlock Link';
+    'Get Link';
 
   return {
     attachment: {
@@ -232,14 +234,30 @@ export function buildFollowPromptPayload({ automation, accountUsername = '' }) {
   };
 }
 
-export function buildGatedSuccessPayload({ automation }) {
+export function buildEmailPromptPayload({ automation }) {
   const followGate = automation?.followGate || automation?.trigger_config?.followGate || {};
-  const parts = [String(followGate.postFollowMessage || '').trim(), String(followGate.gatedContent || '').trim()].filter(
-    Boolean
-  );
+  const text =
+    String(followGate.emailPromptMessage || '').trim() ||
+    'Almost there! Reply with your best email address so I can send your exclusive access & link.';
+  return { text };
+}
+
+export function buildGatedSuccessPayload({ automation, couponCode = null }) {
+  const followGate = automation?.followGate || automation?.trigger_config?.followGate || {};
+  const codeLine = couponCode ? `Your personal code: ${couponCode}` : '';
+  const parts = [
+    String(followGate.postFollowMessage || '').trim(),
+    String(followGate.gatedContent || '').trim(),
+    codeLine,
+  ].filter(Boolean);
   const text = parts.join('\n\n') || 'Thanks for following!';
-  const label = String(followGate.gatedButtonLabel || '').trim();
-  const url = String(followGate.gatedButtonUrl || '').trim();
+  const url =
+    String(automation?.button_url ?? automation?.buttonUrl ?? '').trim() ||
+    String(followGate.gatedButtonUrl || '').trim();
+  const label =
+    String(automation?.button_label ?? automation?.buttonLabel ?? '').trim() ||
+    String(followGate.gatedButtonLabel || '').trim() ||
+    'Get Link';
 
   if (label && url) {
     return {
@@ -334,6 +352,60 @@ export async function ensureInstagramWebhookSubscription({
   } catch (err) {
     console.warn('[Instagram Webhook] subscribed_apps exception:', err.message);
     return { subscribed: false, error: err.message };
+  }
+}
+
+export function pickCommentReplyText(automation) {
+  const list = Array.isArray(automation?.trigger_config?.commentReplies)
+    ? automation.trigger_config.commentReplies
+        .map((r) => String(r || '').trim())
+        .filter(Boolean)
+    : [];
+  if (list.length === 0) return null;
+  const idx = Math.floor(Math.random() * list.length);
+  return list[idx];
+}
+
+/**
+ * Replies publicly to an Instagram post comment via Meta Graph API.
+ */
+export async function replyToInstagramComment({
+  commentId,
+  accessToken,
+  message,
+  fetchImpl = fetch,
+}) {
+  if (!commentId || !accessToken || !message) {
+    return { replied: false, replyId: null, error: 'Missing comment reply parameters.' };
+  }
+
+  try {
+    const version = config.instagram.graphApiVersion || 'v21.0';
+    const host = config.instagram.configId ? 'https://graph.facebook.com' : 'https://graph.instagram.com';
+    const url = `${host}/${version}/${encodeURIComponent(commentId)}/replies`;
+    const body = new URLSearchParams({
+      message: String(message).trim(),
+      access_token: accessToken,
+    });
+
+    const res = await fetchImpl(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) {
+      return {
+        replied: false,
+        replyId: null,
+        error: data?.error?.message || `Comment reply failed (HTTP ${res.status}).`,
+      };
+    }
+
+    return { replied: true, replyId: data.id || null, error: null };
+  } catch (err) {
+    return { replied: false, replyId: null, error: err.message };
   }
 }
 

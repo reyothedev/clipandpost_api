@@ -10,9 +10,28 @@ import {
   checkFollowGateCapability,
   ensureInstagramWebhookSubscription,
 } from '../services/automations/followGate.service.js';
+import {
+  syncAutomationCouponCodes,
+  getCouponPoolSummary,
+} from '../services/supabase/crmDb.service.js';
 
 const VALID_TRIGGERS = new Set(['keyword_dm', 'comment_post', 'story_reply']);
 const VALID_STATUSES = new Set(['draft', 'active', 'paused']);
+
+const normalizeStringList = (val, { lowercase = false } = {}) => {
+  const items = Array.isArray(val)
+    ? val
+    : typeof val === 'string'
+    ? val.split(/[\n,]+/)
+    : [];
+  const cleaned = items
+    .map((item) => {
+      const s = String(item || '').trim();
+      return lowercase ? s.toLowerCase().replace(/\s+/g, '-') : s;
+    })
+    .filter(Boolean);
+  return Array.from(new Set(cleaned));
+};
 
 const normalizeFollowGate = (raw) => {
   const fg = raw && typeof raw === 'object' ? raw : {};
@@ -27,6 +46,11 @@ const normalizeFollowGate = (raw) => {
     gatedContent: String(fg.gatedContent || '').trim(),
     gatedButtonLabel: String(fg.gatedButtonLabel || '').trim(),
     gatedButtonUrl: String(fg.gatedButtonUrl || '').trim(),
+    preventDuplicateDelivery: fg.preventDuplicateDelivery !== false,
+    autoTags: normalizeStringList(fg.autoTags, { lowercase: true }),
+    captureEmail: Boolean(fg.captureEmail),
+    emailPromptMessage: String(fg.emailPromptMessage || '').trim(),
+    couponCodes: normalizeStringList(fg.couponCodes),
   };
 };
 
@@ -92,17 +116,31 @@ const validatePayload = (body) => {
     }
   }
 
-  if (effectiveStatus === 'active' && triggerType === 'comment_post') {
-    if (triggerConfig?.postScope === 'specific' && !String(triggerConfig?.postReference || '').trim()) {
-      return 'Please select or enter a target Instagram post for this comment automation.';
+  if (triggerType === 'comment_post') {
+    const commentReplies = Array.isArray(triggerConfig?.commentReplies)
+      ? triggerConfig.commentReplies.map((r) => String(r || '').trim()).filter(Boolean)
+      : [];
+    if (commentReplies.length > 5) {
+      return 'You can configure up to 5 comment replies.';
+    }
+    if (effectiveStatus === 'active') {
+      if (triggerConfig?.postScope === 'specific' && !String(triggerConfig?.postReference || '').trim()) {
+        return 'Please select or enter a target Instagram post for this comment automation.';
+      }
+      if (commentReplies.length < 3) {
+        return 'At least 3 comment replies are required before activating a comment automation.';
+      }
+    }
+  }
+
+  if (effectiveStatus === 'active') {
+    if (!replyMessage || typeof replyMessage !== 'string' || !replyMessage.trim()) {
+      return 'DM message text is required before activating an automation.';
     }
   }
 
   if (gate.enabled) {
     if (effectiveStatus === 'active') {
-      if (!gate.initialMessage) {
-        return 'Initial DM message is required when Follow to Continue is enabled.';
-      }
       if (!gate.followRequestMessage) {
         return 'Follow request message is required when Follow to Continue is enabled.';
       }
@@ -113,25 +151,16 @@ const validatePayload = (body) => {
     if (gate.gatedButtonUrl && !/^https?:\/\/.+/i.test(gate.gatedButtonUrl)) {
       return 'Post-follow link URL must start with http:// or https://.';
     }
-    if ((gate.gatedButtonLabel && !gate.gatedButtonUrl) || (!gate.gatedButtonLabel && gate.gatedButtonUrl)) {
-      return 'Both link label and URL are required for the optional post-follow link.';
-    }
-  } else if (effectiveStatus === 'active') {
-    if (!replyMessage || typeof replyMessage !== 'string' || !replyMessage.trim()) {
-      return 'Reply message text is required before activating an automation.';
-    }
   }
 
-  if (!gate.enabled) {
-    const trimmedLabel = typeof buttonLabel === 'string' ? buttonLabel.trim() : '';
-    const trimmedUrl = typeof buttonUrl === 'string' ? buttonUrl.trim() : '';
+  const trimmedLabel = typeof buttonLabel === 'string' ? buttonLabel.trim() : '';
+  const trimmedUrl = typeof buttonUrl === 'string' ? buttonUrl.trim() : '';
 
-    if (trimmedUrl && !/^https?:\/\/.+/i.test(trimmedUrl)) {
-      return 'Button URL must start with http:// or https://.';
-    }
-    if ((trimmedLabel && !trimmedUrl) || (!trimmedLabel && trimmedUrl)) {
-      return 'Both button label and URL are required when adding an optional link button.';
-    }
+  if (trimmedUrl && !/^https?:\/\/.+/i.test(trimmedUrl)) {
+    return 'Link URL must start with http:// or https://.';
+  }
+  if (trimmedUrl && !trimmedLabel) {
+    return 'Button label is required when a Link URL is entered.';
   }
 
   return null;
@@ -161,7 +190,8 @@ export const getAutomation = async (req, res) => {
     if (!row) {
       return res.status(404).json({ success: false, error: 'Automation not found.' });
     }
-    return res.json({ success: true, automation: mapAutomationRow(row) });
+    const couponSummary = await getCouponPoolSummary(row.id).catch(() => null);
+    return res.json({ success: true, automation: { ...mapAutomationRow(row), couponSummary } });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -217,13 +247,21 @@ export const createAutomation = async (req, res) => {
     };
 
     const created = await createAutomationRecord(record);
+    const couponSummary = await syncAutomationCouponCodes({
+      automationId: created.id,
+      userId: req.userId,
+      codes: normalizedGate.couponCodes,
+    }).catch((err) => {
+      console.warn('[Automations] Coupon sync skipped:', err.message);
+      return null;
+    });
     if (record.status === 'active') {
       await ensureInstagramWebhookSubscription({
         userId: req.userId,
         igAccountId: record.instagram_account_id,
       });
     }
-    return res.status(201).json({ success: true, automation: mapAutomationRow(created) });
+    return res.status(201).json({ success: true, automation: { ...mapAutomationRow(created), couponSummary } });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }
@@ -287,13 +325,21 @@ export const updateAutomation = async (req, res) => {
     }
 
     const updated = await updateAutomationRecord(req.params.id, req.userId, updates);
+    const couponSummary = await syncAutomationCouponCodes({
+      automationId: updated.id,
+      userId: req.userId,
+      codes: normalizedGate.couponCodes,
+    }).catch((err) => {
+      console.warn('[Automations] Coupon sync skipped:', err.message);
+      return null;
+    });
     if (merged.status === 'active') {
       await ensureInstagramWebhookSubscription({
         userId: req.userId,
         igAccountId: updated?.instagram_account_id || existing?.instagram_account_id,
       });
     }
-    return res.json({ success: true, automation: mapAutomationRow(updated) });
+    return res.json({ success: true, automation: { ...mapAutomationRow(updated), couponSummary } });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
   }

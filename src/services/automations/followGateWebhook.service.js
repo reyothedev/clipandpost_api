@@ -5,8 +5,11 @@ import {
   verifyFollowerStatus,
   buildInitialIntroPayload,
   buildFollowPromptPayload,
+  buildEmailPromptPayload,
   buildGatedSuccessPayload,
   buildStandardReplyPayload,
+  pickCommentReplyText,
+  replyToInstagramComment,
   sendInstagramDirectMessage,
 } from './followGate.service.js';
 import { getConnectedInstagramAccountWithToken } from '../supabase/db.service.js';
@@ -17,8 +20,39 @@ import {
   findActiveAutomationsByTrigger,
   getAutomationByIdForWebhook,
 } from '../supabase/followGateDb.service.js';
+import {
+  upsertAudienceContact,
+  claimSingleUseCouponCode,
+  recordDmConversationEvent,
+} from '../supabase/crmDb.service.js';
 
 const INTERACTION_TTL_MS = 24 * 60 * 60 * 1000;
+const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/;
+
+function buildAutoTags(automation, ...extraTags) {
+  const configured = automation?.trigger_config?.followGate?.autoTags || [];
+  const nameSlug = String(automation?.name || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '-')
+    .replace(/[^a-z0-9_-]/g, '');
+  const tags = [...configured, ...extraTags];
+  if (nameSlug) tags.push(`topic-${nameSlug}`);
+  return tags.filter(Boolean);
+}
+
+function safeUpsertContact(deps, payload) {
+  const fn = deps.upsertContact || upsertAudienceContact;
+  return fn(payload).catch((err) => {
+    console.warn('[CRM] Non-fatal contact upsert error:', err.message);
+    return null;
+  });
+}
+
+function safeRecordEvent(deps, payload) {
+  const fn = deps.recordEvent || recordDmConversationEvent;
+  return fn(payload).catch(() => null);
+}
 
 function doesCommentMatchAutomation(automation, commentData) {
   const cfg = automation?.trigger_config || {};
@@ -71,6 +105,109 @@ function parsePostbackPayload(payload) {
   return null;
 }
 
+async function deliverVerifiedGatedReward({
+  automation,
+  targetAccountId,
+  accessToken,
+  igScopedUserId,
+  igUsername = null,
+  existing = null,
+  capturedEmail = null,
+  deps = {},
+}) {
+  const upsertVerification = deps.upsertVerification || upsertVerificationRecord;
+  const sendDm = deps.sendDm || sendInstagramDirectMessage;
+  const claimCoupon = deps.claimCoupon || claimSingleUseCouponCode;
+
+  const nowIso = new Date().toISOString();
+  const expiresIso = existing?.expires_at || new Date(Date.now() + INTERACTION_TTL_MS).toISOString();
+  const couponCodesConfigured = automation?.trigger_config?.followGate?.couponCodes;
+  const shouldClaimCoupon =
+    Array.isArray(couponCodesConfigured) ? couponCodesConfigured.length > 0 : Boolean(deps.claimCoupon);
+
+  const claimedCode = shouldClaimCoupon
+    ? await claimCoupon({
+        automationId: automation.id,
+        igScopedUserId,
+        igUsername,
+      }).catch(() => null)
+    : null;
+
+  const successMessage = buildGatedSuccessPayload({
+    automation,
+    couponCode: claimedCode,
+  });
+
+  const sendRes = await sendDm({
+    igAccountId: targetAccountId,
+    accessToken,
+    recipient: { id: igScopedUserId },
+    message: successMessage,
+  });
+
+  const resolvedEmail = capturedEmail || existing?.captured_email || null;
+  const resolvedCode = claimedCode || existing?.claimed_coupon_code || null;
+
+  await upsertVerification({
+    automationId: automation.id,
+    userId: automation.user_id,
+    instagramAccountId: targetAccountId,
+    igScopedUserId,
+    igUsername,
+    status: sendRes.sent ? 'completed' : 'error',
+    retryCount: existing?.retry_count || 0,
+    lastCheckedAt: nowIso,
+    verifiedAt: existing?.verified_at || nowIso,
+    deliveredAt: sendRes.sent ? nowIso : null,
+    capturedEmail: resolvedEmail,
+    claimedCouponCode: resolvedCode,
+    lastErrorCode: sendRes.sent ? null : sendRes.code,
+    lastErrorMessage: sendRes.sent ? null : sendRes.error,
+    expiresAt: expiresIso,
+  });
+
+  if (sendRes.sent) {
+    await safeRecordEvent(deps, {
+      userId: automation.user_id,
+      instagramAccountId: targetAccountId,
+      igScopedUserId,
+      igUsername,
+      automationId: automation.id,
+      direction: 'outbound',
+      eventType: 'gated_reward',
+      messageText: successMessage.text || successMessage.attachment?.payload?.text || 'Delivered gated link',
+      metadata: { couponCode: resolvedCode, emailCaptured: Boolean(resolvedEmail) },
+    });
+  }
+
+  await safeUpsertContact(deps, {
+    userId: automation.user_id,
+    instagramAccountId: targetAccountId,
+    igScopedUserId,
+    igUsername,
+    email: resolvedEmail,
+    couponCode: resolvedCode,
+    addTags: buildAutoTags(
+      automation,
+      'converted-via-follow-gate',
+      resolvedEmail ? 'lead-captured' : null,
+      resolvedCode ? 'coupon-claimed' : null
+    ),
+    followGateStatus: 'converted_follower',
+    automationId: automation.id,
+    automationName: automation.name,
+  });
+
+  return {
+    handled: true,
+    action: 'send_gated_content',
+    gatedContentSent: sendRes.sent,
+    couponCode: resolvedCode,
+    capturedEmail: resolvedEmail,
+    error: sendRes.error || null,
+  };
+}
+
 async function resolveVerifiedGatedFlow({
   automation,
   instagramAccountId,
@@ -87,13 +224,15 @@ async function resolveVerifiedGatedFlow({
   const verifyFollower = deps.verifyFollower || verifyFollowerStatus;
   const sendDm = deps.sendDm || sendInstagramDirectMessage;
 
-  if (existing?.status === 'completed' && existing?.delivered_at) {
+  const preventDuplicate = automation?.trigger_config?.followGate?.preventDuplicateDelivery !== false;
+  if (preventDuplicate && existing?.status === 'completed' && existing?.delivered_at) {
     return { handled: true, action: 'already_delivered', gatedContentSent: false };
   }
 
   const now = Date.now();
   const nowIso = new Date(now).toISOString();
-  if (existing?.expires_at && new Date(existing.expires_at).getTime() < now) {
+  const isPostback = interactionType === 'unlock_link' || interactionType === 'im_following';
+  if (isPostback && existing?.expires_at && new Date(existing.expires_at).getTime() < now) {
     await upsertVerification({
       automationId: automation.id,
       userId: automation.user_id,
@@ -105,6 +244,17 @@ async function resolveVerifiedGatedFlow({
       lastErrorCode: 'INTERACTION_EXPIRED',
       lastErrorMessage: 'Follow verification window expired.',
       expiresAt: existing.expires_at,
+    });
+    await safeUpsertContact(deps, {
+      userId: automation.user_id,
+      instagramAccountId,
+      igScopedUserId,
+      igUsername,
+      addTags: buildAutoTags(automation),
+      followGateStatus: 'expired',
+      automationId: automation.id,
+      automationName: automation.name,
+      incrementInteraction: false,
     });
     return { handled: true, action: 'expired', gatedContentSent: false };
   }
@@ -127,7 +277,6 @@ async function resolveVerifiedGatedFlow({
   });
 
   if (!followerCheck.verified) {
-    // If Meta requires active DM consent before checking profile, fall back to Unlock Link prompt on DM trigger
     if (interactionType === 'keyword_dm' && followerCheck.code === 'META_230') {
       const introMessage = buildInitialIntroPayload({ automation });
       const introRes = await sendDm({
@@ -168,32 +317,70 @@ async function resolveVerifiedGatedFlow({
     return { handled: true, action: 'verification_unavailable', gatedContentSent: false, error: followerCheck.error };
   }
 
+  const resolvedUsername = followerCheck.username || igUsername || existing?.ig_username || null;
+
   if (followerCheck.isFollowing === true) {
-    const successMessage = buildGatedSuccessPayload({ automation });
-    const sendRes = await sendDm({
-      igAccountId: targetAccountId,
+    const captureEmail = Boolean(automation?.trigger_config?.followGate?.captureEmail);
+    const hasEmail = Boolean(existing?.captured_email);
+
+    if (captureEmail && !hasEmail) {
+      const emailPrompt = buildEmailPromptPayload({ automation });
+      const promptRes = await sendDm({
+        igAccountId: targetAccountId,
+        accessToken: resolvedAccount.access_token,
+        recipient: { id: igScopedUserId },
+        message: emailPrompt,
+      });
+
+      await upsertVerification({
+        automationId: automation.id,
+        userId: automation.user_id,
+        instagramAccountId: targetAccountId,
+        igScopedUserId,
+        igUsername: resolvedUsername,
+        status: promptRes.sent ? 'awaiting_email' : 'error',
+        retryCount: existing?.retry_count || 0,
+        lastCheckedAt: nowIso,
+        verifiedAt: nowIso,
+        lastErrorCode: promptRes.sent ? null : promptRes.code,
+        lastErrorMessage: promptRes.sent ? null : promptRes.error,
+        expiresAt: existing?.expires_at || new Date(now + INTERACTION_TTL_MS).toISOString(),
+      });
+
+      await safeRecordEvent(deps, {
+        userId: automation.user_id,
+        instagramAccountId: targetAccountId,
+        igScopedUserId,
+        igUsername: resolvedUsername,
+        automationId: automation.id,
+        direction: 'outbound',
+        eventType: 'email_prompt',
+        messageText: emailPrompt.text,
+      });
+
+      await safeUpsertContact(deps, {
+        userId: automation.user_id,
+        instagramAccountId: targetAccountId,
+        igScopedUserId,
+        igUsername: resolvedUsername,
+        addTags: buildAutoTags(automation, 'converted-via-follow-gate', 'awaiting-email'),
+        followGateStatus: 'awaiting_email',
+        automationId: automation.id,
+        automationName: automation.name,
+      });
+
+      return { handled: promptRes.sent, action: 'request_email', gatedContentSent: false, error: promptRes.error || null };
+    }
+
+    return deliverVerifiedGatedReward({
+      automation,
+      targetAccountId,
       accessToken: resolvedAccount.access_token,
-      recipient: { id: igScopedUserId },
-      message: successMessage,
-    });
-
-    await upsertVerification({
-      automationId: automation.id,
-      userId: automation.user_id,
-      instagramAccountId: targetAccountId,
       igScopedUserId,
-      igUsername: followerCheck.username || igUsername || existing?.ig_username || null,
-      status: sendRes.sent ? 'completed' : 'error',
-      retryCount: existing?.retry_count || 0,
-      lastCheckedAt: nowIso,
-      verifiedAt: nowIso,
-      deliveredAt: sendRes.sent ? nowIso : null,
-      lastErrorCode: sendRes.sent ? null : sendRes.code,
-      lastErrorMessage: sendRes.sent ? null : sendRes.error,
-      expiresAt: existing?.expires_at || new Date(now + INTERACTION_TTL_MS).toISOString(),
+      igUsername: resolvedUsername,
+      existing: { ...existing, verified_at: nowIso },
+      deps,
     });
-
-    return { handled: true, action: 'send_gated_content', gatedContentSent: sendRes.sent, error: sendRes.error || null };
   }
 
   const promptPayload = buildFollowPromptPayload({
@@ -217,13 +404,35 @@ async function resolveVerifiedGatedFlow({
     userId: automation.user_id,
     instagramAccountId: targetAccountId,
     igScopedUserId,
-    igUsername: followerCheck.username || igUsername || existing?.ig_username || null,
+    igUsername: resolvedUsername,
     status: promptRes.sent ? 'pending' : 'error',
     retryCount: nextRetryCount,
     lastCheckedAt: nowIso,
     lastErrorCode: promptRes.sent ? null : promptRes.code,
     lastErrorMessage: promptRes.sent ? null : promptRes.error,
     expiresAt: existing?.expires_at || new Date(now + INTERACTION_TTL_MS).toISOString(),
+  });
+
+  await safeRecordEvent(deps, {
+    userId: automation.user_id,
+    instagramAccountId: targetAccountId,
+    igScopedUserId,
+    igUsername: resolvedUsername,
+    automationId: automation.id,
+    direction: 'outbound',
+    eventType: 'follow_prompt',
+    messageText: promptPayload.attachment?.payload?.text || 'Sent follow prompt',
+  });
+
+  await safeUpsertContact(deps, {
+    userId: automation.user_id,
+    instagramAccountId: targetAccountId,
+    igScopedUserId,
+    igUsername: resolvedUsername,
+    addTags: buildAutoTags(automation, 'awaiting-follow-gate'),
+    followGateStatus: 'pending_follow',
+    automationId: automation.id,
+    automationName: automation.name,
   });
 
   return {
@@ -236,9 +445,7 @@ async function resolveVerifiedGatedFlow({
 }
 
 /**
- * Step 1: When someone comments on a configured post, immediately send the
- * configurable introductory DM with an "Unlock Link" button (or standard reply if gate is off).
- * Does NOT perform follower verification before sending this first DM.
+ * Step 1: Comment-to-DM entry point.
  */
 export async function processCommentFollowGate({
   instagramAccountId,
@@ -261,6 +468,7 @@ export async function processCommentFollowGate({
   const getVerification = deps.getVerification || getVerificationRecord;
   const upsertVerification = deps.upsertVerification || upsertVerificationRecord;
   const sendDm = deps.sendDm || sendInstagramDirectMessage;
+  const replyToComment = deps.replyToComment || replyToInstagramComment;
 
   const automations = await findAutomations(instagramAccountId);
   const matched = automations.find((auto) => doesCommentMatchAutomation(auto, commentData));
@@ -273,7 +481,28 @@ export async function processCommentFollowGate({
     return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
   }
 
+  const commenterUsername = commentData?.from?.username || null;
+  await safeRecordEvent(deps, {
+    userId: matched.user_id,
+    instagramAccountId,
+    igScopedUserId: commenterId,
+    igUsername: commenterUsername,
+    automationId: matched.id,
+    direction: 'inbound',
+    eventType: 'comment',
+    messageText: commentData?.text || 'Commented on post',
+  });
+
   if (!matched?.trigger_config?.followGate?.enabled) {
+    const commentReplyText = pickCommentReplyText(matched);
+    const commentReplyRes = commentReplyText
+      ? await replyToComment({
+          commentId,
+          accessToken: account.access_token,
+          message: commentReplyText,
+        }).catch(() => ({ replied: false }))
+      : { replied: false };
+
     const standardPayload = buildStandardReplyPayload({ automation: matched });
     const replyRes = await sendDm({
       igAccountId: instagramAccountId,
@@ -281,18 +510,39 @@ export async function processCommentFollowGate({
       recipient: { comment_id: commentId },
       message: standardPayload,
     });
+    await safeUpsertContact(deps, {
+      userId: matched.user_id,
+      instagramAccountId,
+      igScopedUserId: commenterId,
+      igUsername: commenterUsername,
+      addTags: buildAutoTags(matched),
+      followGateStatus: 'interacted',
+      automationId: matched.id,
+      automationName: matched.name,
+    });
     return {
       handled: replyRes.sent,
       action: 'send_standard_reply',
       gatedContentSent: false,
+      commentReplySent: Boolean(commentReplyRes.replied),
       error: replyRes.error || null,
     };
   }
 
+  const preventDuplicate = matched?.trigger_config?.followGate?.preventDuplicateDelivery !== false;
   const existing = await getVerification(matched.id, commenterId);
-  if (existing?.status === 'completed' && existing?.delivered_at) {
+  if (preventDuplicate && existing?.status === 'completed' && existing?.delivered_at) {
     return { handled: true, action: 'already_delivered', gatedContentSent: false };
   }
+
+  const commentReplyText = pickCommentReplyText(matched);
+  const commentReplyRes = commentReplyText
+    ? await replyToComment({
+        commentId,
+        accessToken: account.access_token,
+        message: commentReplyText,
+      }).catch(() => ({ replied: false }))
+    : { replied: false };
 
   const expiresIso = new Date(Date.now() + INTERACTION_TTL_MS).toISOString();
   const introMessage = buildInitialIntroPayload({ automation: matched });
@@ -309,26 +559,38 @@ export async function processCommentFollowGate({
     userId: matched.user_id,
     instagramAccountId,
     igScopedUserId: commenterId,
-    igUsername: commentData?.from?.username || null,
+    igUsername: commenterUsername,
     status: sendRes.sent ? 'pending' : 'error',
-    retryCount: existing?.retry_count || 0,
+    retryCount: preventDuplicate ? existing?.retry_count || 0 : 0,
     lastCheckedAt: null,
+    deliveredAt: preventDuplicate ? existing?.delivered_at || null : null,
     lastErrorCode: sendRes.sent ? null : sendRes.code,
     lastErrorMessage: sendRes.sent ? null : sendRes.error,
     expiresAt: expiresIso,
+  });
+
+  await safeUpsertContact(deps, {
+    userId: matched.user_id,
+    instagramAccountId,
+    igScopedUserId: commenterId,
+    igUsername: commenterUsername,
+    addTags: buildAutoTags(matched, 'awaiting-follow-gate'),
+    followGateStatus: 'pending_follow',
+    automationId: matched.id,
+    automationName: matched.name,
   });
 
   return {
     handled: sendRes.sent,
     action: 'send_initial_dm',
     gatedContentSent: false,
+    commentReplySent: Boolean(commentReplyRes.replied),
     error: sendRes.error || null,
   };
 }
 
 /**
- * Handles incoming DM keyword automations (`keyword_dm`), supporting both
- * standard automated replies and Follow-to-Continue gated DMs.
+ * Handles incoming DM keyword automations, email capture replies, and button DM fallbacks.
  */
 export async function processKeywordDmWebhook({
   instagramAccountId,
@@ -356,12 +618,53 @@ export async function processKeywordDmWebhook({
   const getVerification = deps.getVerification || getVerificationRecord;
   const sendDm = deps.sendDm || sendInstagramDirectMessage;
 
-  // Fallback for button clicks surfaced as text DMs when a user has a pending follow-gate check
   const pending = await findPendingVerification(instagramAccountId, senderId);
   if (pending?.automation_id) {
     const pendingAutomation = await getAutomation(pending.automation_id);
     const fg = pendingAutomation?.trigger_config?.followGate;
+
     if (pendingAutomation?.status === 'active' && fg?.enabled) {
+      if (pending.status === 'awaiting_email') {
+        const account = await getAccountToken(pendingAutomation.user_id);
+        if (!account?.access_token) {
+          return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
+        }
+        const emailMatch = messageText.match(EMAIL_REGEX);
+        if (emailMatch) {
+          const capturedEmail = emailMatch[0].toLowerCase();
+          await safeRecordEvent(deps, {
+            userId: pendingAutomation.user_id,
+            instagramAccountId,
+            igScopedUserId: senderId,
+            igUsername: pending.ig_username || null,
+            automationId: pendingAutomation.id,
+            direction: 'inbound',
+            eventType: 'email_reply',
+            messageText: capturedEmail,
+          });
+          return deliverVerifiedGatedReward({
+            automation: pendingAutomation,
+            targetAccountId: instagramAccountId,
+            accessToken: account.access_token,
+            igScopedUserId: senderId,
+            igUsername: pending.ig_username || null,
+            existing: pending,
+            capturedEmail,
+            deps,
+          });
+        }
+
+        await sendDm({
+          igAccountId: instagramAccountId,
+          accessToken: account.access_token,
+          recipient: { id: senderId },
+          message: {
+            text: 'Please reply with a valid email address (for example: name@example.com) so I can send your link.',
+          },
+        });
+        return { handled: true, action: 'reprompt_email', gatedContentSent: false };
+      }
+
       const unlockText = (String(fg.initialButtonLabel || '').trim() || 'Unlock Link').toLowerCase();
       const followText = (String(fg.imFollowingLabel || '').trim() || "I'm Following").toLowerCase();
       const lowerMsg = messageText.toLowerCase();
@@ -389,6 +692,16 @@ export async function processKeywordDmWebhook({
     return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
   }
 
+  await safeRecordEvent(deps, {
+    userId: matched.user_id,
+    instagramAccountId,
+    igScopedUserId: senderId,
+    automationId: matched.id,
+    direction: 'inbound',
+    eventType: 'keyword_dm',
+    messageText,
+  });
+
   if (!matched?.trigger_config?.followGate?.enabled) {
     const standardPayload = buildStandardReplyPayload({ automation: matched });
     const sendRes = await sendDm({
@@ -396,6 +709,15 @@ export async function processKeywordDmWebhook({
       accessToken: account.access_token,
       recipient: { id: senderId },
       message: standardPayload,
+    });
+    await safeUpsertContact(deps, {
+      userId: matched.user_id,
+      instagramAccountId,
+      igScopedUserId: senderId,
+      addTags: buildAutoTags(matched),
+      followGateStatus: 'interacted',
+      automationId: matched.id,
+      automationName: matched.name,
     });
     return {
       handled: sendRes.sent,

@@ -26,7 +26,7 @@ export async function findLatestPendingVerificationForUser(instagramAccountId, i
     .select('*')
     .eq('instagram_account_id', String(instagramAccountId))
     .eq('ig_scoped_user_id', String(igScopedUserId))
-    .eq('status', 'pending')
+    .in('status', ['pending', 'awaiting_email'])
     .order('updated_at', { ascending: false })
     .limit(1)
     .maybeSingle();
@@ -48,6 +48,8 @@ export async function upsertVerificationRecord({
   lastCheckedAt = null,
   verifiedAt = null,
   deliveredAt = null,
+  capturedEmail = null,
+  claimedCouponCode = null,
   lastErrorCode = null,
   lastErrorMessage = null,
   expiresAt = null,
@@ -69,6 +71,8 @@ export async function upsertVerificationRecord({
     last_checked_at: lastCheckedAt,
     verified_at: verifiedAt,
     delivered_at: deliveredAt,
+    captured_email: capturedEmail,
+    claimed_coupon_code: claimedCouponCode,
     last_error_code: lastErrorCode,
     last_error_message: lastErrorMessage,
     expires_at: expiresAt,
