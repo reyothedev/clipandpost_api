@@ -19,6 +19,24 @@ export async function getVerificationRecord(automationId, igScopedUserId) {
   return data || null;
 }
 
+export async function findLatestPendingVerificationForUser(instagramAccountId, igScopedUserId) {
+  if (!isSupabaseConfigured() || !instagramAccountId || !igScopedUserId) return null;
+  const { data, error } = await getSupabaseClient()
+    .from(VERIFICATIONS_TABLE)
+    .select('*')
+    .eq('instagram_account_id', String(instagramAccountId))
+    .eq('ig_scoped_user_id', String(igScopedUserId))
+    .eq('status', 'pending')
+    .order('updated_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  if (error) {
+    throw new Error(`Failed to query pending follow gate verification: ${error.message}`);
+  }
+  return data || null;
+}
+
 export async function upsertVerificationRecord({
   automationId,
   userId,

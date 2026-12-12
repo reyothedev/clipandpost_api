@@ -31,6 +31,32 @@ export function verifyMetaWebhookSignature(rawBody, signatureHeader, appSecret =
   return crypto.timingSafeEqual(sigBuf, expectedBuf);
 }
 
+function enqueueMessagingEvent(targetIgAccountId, messagingEvent, tasks) {
+  if (!messagingEvent || typeof messagingEvent !== 'object') return;
+
+  if (messagingEvent?.postback?.payload) {
+    tasks.push(
+      processFollowGatePostback({
+        instagramAccountId: targetIgAccountId,
+        messagingEvent,
+      }).catch((err) => {
+        console.error('[Webhook] Postback processing error:', err.message);
+        return { handled: false, error: err.message };
+      })
+    );
+  } else if (messagingEvent?.message && !messagingEvent.message.is_echo) {
+    tasks.push(
+      processKeywordDmWebhook({
+        instagramAccountId: targetIgAccountId,
+        messagingEvent,
+      }).catch((err) => {
+        console.error('[Webhook] Keyword DM processing error:', err.message);
+        return { handled: false, error: err.message };
+      })
+    );
+  }
+}
+
 /**
  * GET /api/webhooks/instagram
  * Handles Meta webhook subscription verification challenge.
@@ -71,9 +97,23 @@ export const receiveInstagramWebhook = async (req, res) => {
   }
 
   const body = req.body || {};
+  const entrySummary = Array.isArray(body.entry)
+    ? body.entry.map((e) => ({
+        id: e?.id || null,
+        changes: Array.isArray(e?.changes) ? e.changes.map((c) => c?.field) : [],
+        messagingKeys: Array.isArray(e?.messaging)
+          ? e.messaging.map((m) => ({
+              hasPostback: Boolean(m?.postback),
+              hasMessage: Boolean(m?.message),
+              isEcho: Boolean(m?.message?.is_echo),
+            }))
+          : [],
+      }))
+    : [];
+
   console.log('[Webhook] Received POST /api/webhooks/instagram:', {
     object: body.object,
-    entryCount: Array.isArray(body.entry) ? body.entry.length : 0,
+    entrySummary,
   });
 
   if (body.object !== 'instagram' || !Array.isArray(body.entry)) {
@@ -97,6 +137,14 @@ export const receiveInstagramWebhook = async (req, res) => {
               return { handled: false, error: err.message };
             })
           );
+        } else if (
+          (change?.field === 'messaging_postbacks' || change?.field === 'messages') &&
+          change?.value
+        ) {
+          const val = change.value;
+          const normalizedEvent = val?.postback || val?.message ? val : { postback: val };
+          const targetIgAccountId = normalizedEvent?.recipient?.id || instagramAccountId;
+          enqueueMessagingEvent(targetIgAccountId, normalizedEvent, tasks);
         }
       }
     }
@@ -104,27 +152,7 @@ export const receiveInstagramWebhook = async (req, res) => {
     if (Array.isArray(entry?.messaging)) {
       for (const messagingEvent of entry.messaging) {
         const targetIgAccountId = messagingEvent?.recipient?.id || instagramAccountId;
-        if (messagingEvent?.postback?.payload) {
-          tasks.push(
-            processFollowGatePostback({
-              instagramAccountId: targetIgAccountId,
-              messagingEvent,
-            }).catch((err) => {
-              console.error('[Webhook] Postback processing error:', err.message);
-              return { handled: false, error: err.message };
-            })
-          );
-        } else if (messagingEvent?.message && !messagingEvent.message.is_echo) {
-          tasks.push(
-            processKeywordDmWebhook({
-              instagramAccountId: targetIgAccountId,
-              messagingEvent,
-            }).catch((err) => {
-              console.error('[Webhook] Keyword DM processing error:', err.message);
-              return { handled: false, error: err.message };
-            })
-          );
-        }
+        enqueueMessagingEvent(targetIgAccountId, messagingEvent, tasks);
       }
     }
   }

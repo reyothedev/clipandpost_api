@@ -12,6 +12,7 @@ import {
 import { getConnectedInstagramAccountWithToken } from '../supabase/db.service.js';
 import {
   getVerificationRecord,
+  findLatestPendingVerificationForUser,
   upsertVerificationRecord,
   findActiveAutomationsByTrigger,
   getAutomationByIdForWebhook,
@@ -348,9 +349,34 @@ export async function processKeywordDmWebhook({
   const findAutomations =
     deps.findAutomations ||
     ((accId) => findActiveAutomationsByTrigger(accId, 'keyword_dm'));
+  const findPendingVerification =
+    deps.findPendingVerification || findLatestPendingVerificationForUser;
+  const getAutomation = deps.getAutomation || getAutomationByIdForWebhook;
   const getAccountToken = deps.getAccountToken || getConnectedInstagramAccountWithToken;
   const getVerification = deps.getVerification || getVerificationRecord;
   const sendDm = deps.sendDm || sendInstagramDirectMessage;
+
+  // Fallback for button clicks surfaced as text DMs when a user has a pending follow-gate check
+  const pending = await findPendingVerification(instagramAccountId, senderId);
+  if (pending?.automation_id) {
+    const pendingAutomation = await getAutomation(pending.automation_id);
+    const fg = pendingAutomation?.trigger_config?.followGate;
+    if (pendingAutomation?.status === 'active' && fg?.enabled) {
+      const unlockText = (String(fg.initialButtonLabel || '').trim() || 'Unlock Link').toLowerCase();
+      const followText = (String(fg.imFollowingLabel || '').trim() || "I'm Following").toLowerCase();
+      const lowerMsg = messageText.toLowerCase();
+      if (lowerMsg === unlockText || lowerMsg === followText) {
+        return resolveVerifiedGatedFlow({
+          automation: pendingAutomation,
+          instagramAccountId,
+          igScopedUserId: senderId,
+          interactionType: lowerMsg === followText ? 'im_following' : 'unlock_link',
+          existing: pending,
+          deps,
+        });
+      }
+    }
+  }
 
   const automations = await findAutomations(instagramAccountId);
   const matched = automations.find((auto) => doesDmMatchAutomation(auto, messageText));
