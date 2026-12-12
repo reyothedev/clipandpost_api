@@ -1,13 +1,15 @@
-import { log } from "console";
+import crypto from "crypto";
 import { config } from "../config/env.js";
 import instagramService from "../services/instagram.service.js";
 import { getSupabaseAdminClient, isSupabaseConfigured } from "../config/supabase.js";
+import { DEFAULT_SANDBOX_USER_ID } from "../middleware/auth.middleware.js";
+import {
+  saveConnectedInstagramAccount,
+  getConnectedInstagramAccounts as fetchConnectedAccountsForUser,
+  getConnectedInstagramAccountWithToken,
+  disconnectInstagramAccount,
+} from "../services/supabase/db.service.js";
 
-/**
- * Helper to parse Cookie header into key-value map.
- * @param {string} cookieHeader
- * @returns {Record<string, string>}
- */
 const parseCookies = (cookieHeader) => {
   if (!cookieHeader) return {};
   const cookies = {};
@@ -19,6 +21,39 @@ const parseCookies = (cookieHeader) => {
     }
   });
   return cookies;
+};
+
+const signOAuthUserBinding = (state, userId) => {
+  const secret = config.instagram.appSecret || "clipandpost_oauth_secret";
+  const hmac = crypto
+    .createHmac("sha256", secret)
+    .update(`${state}.${userId}`)
+    .digest("hex");
+  return `${userId}.${hmac}`;
+};
+
+const verifyOAuthUserBinding = (cookieVal, state) => {
+  if (!cookieVal || !state) return DEFAULT_SANDBOX_USER_ID;
+  const dotIdx = cookieVal.lastIndexOf(".");
+  if (dotIdx <= 0) return DEFAULT_SANDBOX_USER_ID;
+  const userId = cookieVal.slice(0, dotIdx);
+  const sig = cookieVal.slice(dotIdx + 1);
+  const secret = config.instagram.appSecret || "clipandpost_oauth_secret";
+  const expected = crypto
+    .createHmac("sha256", secret)
+    .update(`${state}.${userId}`)
+    .digest("hex");
+  try {
+    if (
+      sig.length === expected.length &&
+      crypto.timingSafeEqual(Buffer.from(sig, "hex"), Buffer.from(expected, "hex"))
+    ) {
+      return userId;
+    }
+  } catch {
+    return DEFAULT_SANDBOX_USER_ID;
+  }
+  return DEFAULT_SANDBOX_USER_ID;
 };
 
 /**
@@ -36,13 +71,20 @@ export const connectInstagram = async (req, res, next) => {
     }
 
     const state = instagramService.generateOAuthState();
+    const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
 
-    // Store state in httpOnly cookie for CSRF verification
     res.cookie("ig_oauth_state", state, {
       httpOnly: true,
       secure: config.isProduction,
       sameSite: "lax",
-      maxAge: 15 * 60 * 1000, // 15 minutes
+      maxAge: 15 * 60 * 1000,
+    });
+
+    res.cookie("ig_oauth_user", signOAuthUserBinding(state, userId), {
+      httpOnly: true,
+      secure: config.isProduction,
+      sameSite: "lax",
+      maxAge: 15 * 60 * 1000,
     });
 
     const authUrl = instagramService.buildAuthorizationUrl(state);
@@ -56,26 +98,23 @@ export const connectInstagram = async (req, res, next) => {
 
     return res.redirect(authUrl);
   } catch (error) {
-    console.log(error);
-
     next(error);
   }
 };
 
-const getDashboardRedirectUrl = (req, queryString = "") => {
+const getDashboardRedirectUrl = (_req, queryString = "") => {
   const base = config.frontendUrl || "http://localhost:3000";
-  return `${base.replace(/\/+$/, "")}/dashboard${queryString}`;
+  return `${base.replace(/\/+$/, "")}/app/dashboard${queryString}`;
 };
 
 /**
  * Handles the OAuth redirect callback from Meta/Instagram.
  * GET /api/instagram/callback
  */
-export const handleOAuthCallback = async (req, res, next) => {
+export const handleOAuthCallback = async (req, res) => {
   try {
     const { code, state, error, error_reason, error_description } = req.query;
 
-    // 1. Handle user cancellation or Meta authorization errors
     if (error || error_reason) {
       const errorMessage =
         error_description ||
@@ -92,7 +131,6 @@ export const handleOAuthCallback = async (req, res, next) => {
       );
     }
 
-    // 2. Validate CSRF state token (supports cookies & cryptographic HMAC)
     const cookies = parseCookies(req.headers.cookie);
     const cookieState = cookies.ig_oauth_state;
 
@@ -108,24 +146,17 @@ export const handleOAuthCallback = async (req, res, next) => {
       );
     }
 
-    // Clear OAuth state cookie
+    const oauthUserId = verifyOAuthUserBinding(cookies.ig_oauth_user, state);
+
     res.clearCookie("ig_oauth_state");
+    res.clearCookie("ig_oauth_user");
 
-    // 3. Exchange authorization code for short-lived access token
     const tokenData = await instagramService.exchangeCodeForToken(String(code));
+    const longLivedData = await instagramService.getLongLivedToken(tokenData.access_token);
+    const profile = await instagramService.getInstagramProfile(longLivedData.access_token);
 
-    // 4. Exchange for long-lived access token (60 days)
-    const longLivedData = await instagramService.getLongLivedToken(
-      tokenData.access_token,
-    );
-
-    // 5. Query user profile from graph.instagram.com/v21.0/me
-    const profile = await instagramService.getInstagramProfile(
-      longLivedData.access_token,
-    );
-
-    // 6. Store connected account in secure session
     const sessionId = instagramService.createConnectionSession({
+      userId: oauthUserId,
       instagram_user_id: profile.user_id,
       username: profile.username,
       account_name: profile.name || profile.username,
@@ -135,41 +166,36 @@ export const handleOAuthCallback = async (req, res, next) => {
       expiresInSeconds: longLivedData.expires_in,
     });
 
-    // 7. Persist to Supabase if configured
     if (isSupabaseConfigured()) {
       try {
         const supabase = getSupabaseAdminClient();
-        await supabase.from("instagram_accounts").upsert(
-          {
-            user_id: "00000000-0000-0000-0000-000000000001",
-            platform: "instagram",
-            instagram_user_id: profile.user_id,
-            username: profile.username,
-            account_name: profile.name || profile.username,
-            profile_picture_url: profile.profile_picture_url || "",
-            access_token: longLivedData.access_token,
-            token_expires_at: new Date(
-              Date.now() + (longLivedData.expires_in || 5184000) * 1000
-            ).toISOString(),
-            status: "connected",
-            updated_at: new Date().toISOString(),
-          },
-          { onConflict: "user_id,instagram_user_id" }
-        );
+        await supabase
+          .from("profiles")
+          .upsert({ id: oauthUserId, updated_at: new Date().toISOString() }, { onConflict: "id" });
+
+        await saveConnectedInstagramAccount({
+          userId: oauthUserId,
+          instagramUserId: profile.user_id,
+          username: profile.username,
+          accountName: profile.name || profile.username,
+          profilePictureUrl: profile.profile_picture_url || "",
+          accessToken: longLivedData.access_token,
+          tokenExpiresAt: new Date(
+            Date.now() + (longLivedData.expires_in || 5184000) * 1000
+          ).toISOString(),
+        });
       } catch (dbErr) {
         console.warn("[Instagram Controller] Supabase persistence warning:", dbErr.message);
       }
     }
 
-    // 8. Set secure session cookie
     res.cookie("ig_session_id", sessionId, {
       httpOnly: true,
       secure: config.isProduction,
       sameSite: "lax",
-      maxAge: 60 * 24 * 3600 * 1000, // 60 days
+      maxAge: 60 * 24 * 3600 * 1000,
     });
 
-    // 9. Redirect back to frontend dashboard with confirmation and session token
     return res.redirect(
       getDashboardRedirectUrl(req, `?instagram_connected=true&session_id=${sessionId}`)
     );
@@ -184,52 +210,94 @@ export const handleOAuthCallback = async (req, res, next) => {
 };
 
 /**
- * Retrieves the currently connected Instagram account for the user's session.
+ * Retrieves the currently connected Instagram account for the active user/session.
  * GET /api/instagram/account
  */
 export const getConnectedAccount = async (req, res, next) => {
   try {
+    const configured = instagramService.isInstagramConfigured();
     const cookies = parseCookies(req.headers.cookie);
     const sessionId = req.query.session_id || cookies.ig_session_id;
+    const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
 
-    let account = sessionId ? instagramService.getConnectedAccount(sessionId) : null;
+    let accounts = [];
 
-    // Check Supabase if not in memory session
-    if (!account && isSupabaseConfigured()) {
-      try {
-        const supabase = getSupabaseAdminClient();
-        const { data: supaAccount } = await supabase
-          .from("instagram_accounts")
-          .select("id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, token_expires_at, created_at, updated_at")
-          .eq("user_id", "00000000-0000-0000-0000-000000000001")
-          .eq("status", "connected")
-          .order("updated_at", { ascending: false })
-          .limit(1)
-          .maybeSingle();
-
-        if (supaAccount) {
-          account = supaAccount;
-        }
-      } catch (dbErr) {
-        console.warn("[Instagram Controller] Supabase query notice:", dbErr.message);
-      }
+    if (isSupabaseConfigured()) {
+      accounts = await fetchConnectedAccountsForUser(userId);
     }
+
+    if (accounts.length === 0 && !req.isAuthenticated && sessionId) {
+      const memAcc = instagramService.getConnectedAccount(sessionId);
+      if (memAcc) accounts = [memAcc];
+    }
+
+    const account = accounts[0] || null;
 
     if (!account) {
       return res.status(200).json({
         success: true,
+        configured,
         connected: false,
         account: null,
+        accounts: [],
       });
     }
 
     return res.status(200).json({
       success: true,
+      configured,
       connected: true,
       account,
+      accounts,
     });
   } catch (error) {
     next(error);
+  }
+};
+
+/**
+ * Lists recent Instagram posts for the authenticated user's connected account.
+ * Read-only helper for automation post selection.
+ * GET /api/instagram/media
+ */
+export const listInstagramMedia = async (req, res) => {
+  try {
+    const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
+    const accountWithToken = await getConnectedInstagramAccountWithToken(userId);
+    if (!accountWithToken?.access_token || !accountWithToken?.instagram_user_id) {
+      return res.json({ success: true, media: [] });
+    }
+
+    const apiVersion = config.instagram.graphApiVersion || 'v21.0';
+    const fields = 'id,caption,media_type,permalink,timestamp';
+    const endpoint = config.instagram.configId
+      ? `https://graph.facebook.com/${apiVersion}/${accountWithToken.instagram_user_id}/media`
+      : `https://graph.instagram.com/${apiVersion}/${accountWithToken.instagram_user_id}/media`;
+
+    const url = new URL(endpoint);
+    url.searchParams.set('fields', fields);
+    url.searchParams.set('limit', '12');
+    url.searchParams.set('access_token', accountWithToken.access_token);
+
+    const response = await fetch(url.toString());
+    const data = await response.json().catch(() => ({}));
+
+    if (!response.ok || !Array.isArray(data.data)) {
+      return res.json({ success: true, media: [] });
+    }
+
+    return res.json({
+      success: true,
+      media: data.data.map((m) => ({
+        id: m.id,
+        caption: m.caption || '',
+        mediaType: m.media_type || 'VIDEO',
+        permalink: m.permalink || '',
+        timestamp: m.timestamp || null,
+      })),
+    });
+  } catch {
+    return res.json({ success: true, media: [] });
   }
 };
 
@@ -242,24 +310,16 @@ export const disconnectAccount = async (req, res, next) => {
     const cookies = parseCookies(req.headers.cookie);
     const sessionId =
       req.body?.session_id || req.query.session_id || cookies.ig_session_id;
+    const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
 
     if (sessionId) {
       instagramService.removeConnectionSession(sessionId);
     }
 
     if (isSupabaseConfigured()) {
-      try {
-        const supabase = getSupabaseAdminClient();
-        await supabase
-          .from("instagram_accounts")
-          .update({
-            status: "disconnected",
-            access_token: "",
-            updated_at: new Date().toISOString(),
-          })
-          .eq("user_id", "00000000-0000-0000-0000-000000000001");
-      } catch (dbErr) {
-        console.warn("[Instagram Controller] Supabase disconnect warning:", dbErr.message);
+      const result = await disconnectInstagramAccount(userId, req.body?.instagramUserId || null);
+      if (!result.success) {
+        console.warn("[Instagram Controller] Supabase disconnect warning:", result.error);
       }
     }
 
@@ -279,7 +339,7 @@ export const disconnectAccount = async (req, res, next) => {
  * Publishes a video to Instagram Reels.
  * POST /api/instagram/publish
  */
-export const publishVideo = async (req, res, next) => {
+export const publishVideo = async (req, res) => {
   try {
     const cookies = parseCookies(req.headers.cookie);
     const sessionId =

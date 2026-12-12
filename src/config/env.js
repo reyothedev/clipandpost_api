@@ -28,6 +28,7 @@ export const config = {
     scopes:
       process.env.INSTAGRAM_SCOPES ||
       "instagram_business_basic,instagram_business_content_publish",
+    webhookVerifyToken: process.env.INSTAGRAM_WEBHOOK_VERIFY_TOKEN || "",
   },
   r2: {
     accountId: process.env.R2_ACCOUNT_ID || "",

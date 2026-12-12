@@ -189,6 +189,10 @@ export const persistSchedule = async (scheduleData, entriesData = []) => {
   if (!projectId || !userId || !startDate || !startTime || !intervalValue || intervalValue <= 0) {
     throw new Error('Missing required schedule fields.');
   }
+  const totalMinutes = intervalUnit === 'minutes' ? Number(intervalValue) : Number(intervalValue) * 60;
+  if (!Number.isFinite(totalMinutes) || totalMinutes < 5) {
+    throw new Error('Posting interval must be at least 5 minutes.');
+  }
   if (!isSupabaseConfigured()) {
     throw new Error('Supabase credentials are not configured.');
   }
@@ -368,6 +372,21 @@ export const getConnectedInstagramAccount = async (userId = DEFAULT_SANDBOX_USER
   }
 };
 
+export const getConnectedInstagramAccounts = async (userId = DEFAULT_SANDBOX_USER_ID) => {
+  if (!isSupabaseConfigured()) return [];
+  try {
+    const { data, error } = await getSupabaseClient()
+      .from('instagram_accounts')
+      .select('id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, token_expires_at, created_at, updated_at')
+      .eq('user_id', userId)
+      .eq('status', 'connected')
+      .order('updated_at', { ascending: false });
+    return error ? [] : data || [];
+  } catch {
+    return [];
+  }
+};
+
 export const getConnectedInstagramAccountWithToken = async (userId = DEFAULT_SANDBOX_USER_ID) => {
   if (!isSupabaseConfigured()) return null;
   try {
@@ -505,6 +524,26 @@ export const claimSingleScheduleEntry = async (entryId, userId, workerId) => {
   if (entry.status === 'published') return { claimed: false, error: 'Already published.' };
   if (entry.status === 'cancelled') return { claimed: false, error: 'Entry is cancelled.' };
   if (entry.status === 'processing') return { claimed: false, error: 'Entry is currently processing.' };
+  if (entry.status === 'blocked') {
+    return { claimed: false, error: 'This clip is blocked until earlier clips in the sequence are published.' };
+  }
+
+  // Strict sequential check: no earlier clip may be unpublished (except cancelled)
+  const { data: blockers } = await client
+    .from('schedule_entries')
+    .select('sequence, status')
+    .eq('schedule_id', entry.schedule_id)
+    .lt('sequence', entry.sequence)
+    .in('status', ['pending', 'scheduled', 'processing', 'retrying', 'failed', 'blocked'])
+    .order('sequence', { ascending: true })
+    .limit(1);
+
+  if (blockers && blockers.length > 0) {
+    return {
+      claimed: false,
+      error: `Previous clip #${blockers[0].sequence} (${blockers[0].status}) must be published first.`
+    };
+  }
 
   const now = new Date().toISOString();
   const { data: updated, error: updateErr } = await client
@@ -517,6 +556,33 @@ export const claimSingleScheduleEntry = async (entryId, userId, workerId) => {
 
   if (updateErr || !updated) return { claimed: false, error: 'Entry was already claimed.' };
   return { claimed: true, entry: updated, schedule };
+};
+
+export const recalculateSubsequentScheduleEntries = async (scheduleId, afterSequence, referenceTime) => {
+  if (!isSupabaseConfigured() || !scheduleId) return;
+  try {
+    await getSupabaseClient().rpc('recalculate_subsequent_schedule_entries', {
+      p_schedule_id: scheduleId,
+      p_after_sequence: afterSequence,
+      p_reference_time: referenceTime || new Date().toISOString()
+    });
+  } catch (err) {
+    console.warn('[recalculateSubsequentScheduleEntries] Warning:', err.message);
+  }
+};
+
+export const markSubsequentEntriesBlocked = async (scheduleId, afterSequence) => {
+  if (!isSupabaseConfigured() || !scheduleId) return;
+  try {
+    await getSupabaseClient()
+      .from('schedule_entries')
+      .update({ status: 'blocked', updated_at: new Date().toISOString() })
+      .eq('schedule_id', scheduleId)
+      .gt('sequence', afterSequence)
+      .in('status', ['pending', 'scheduled']);
+  } catch (err) {
+    console.warn('[markSubsequentEntriesBlocked] Warning:', err.message);
+  }
 };
 
 export const updateScheduleEntry = async (entryId, fields) => {
@@ -561,12 +627,15 @@ export const cancelScheduleEntryById = async (entryId, userId) => {
   const client = getSupabaseClient();
   const { data: entry, error: fetchErr } = await client
     .from('schedule_entries')
-    .select('id, status, schedules!inner(user_id)')
+    .select('id, schedule_id, sequence, status, schedules!inner(user_id)')
     .eq('id', entryId)
     .single();
   if (fetchErr || !entry) return { success: false, error: 'Schedule entry not found.' };
   if (entry.schedules.user_id !== userId) return { success: false, error: 'Unauthorized.' };
   if (entry.status === 'published') return { success: false, error: 'Already-published entries cannot be cancelled.' };
+  if (entry.status === 'processing') {
+    return { success: false, error: 'Cannot cancel a clip while Instagram is processing it.' };
+  }
 
   const { data, error } = await client
     .from('schedule_entries')
@@ -574,7 +643,22 @@ export const cancelScheduleEntryById = async (entryId, userId) => {
     .eq('id', entryId)
     .select()
     .single();
-  return error ? { success: false, error: error.message } : { success: true, entry: data };
+  if (error) return { success: false, error: error.message };
+
+  const { data: prevPublished } = await client
+    .from('schedule_entries')
+    .select('published_at')
+    .eq('schedule_id', entry.schedule_id)
+    .eq('status', 'published')
+    .lt('sequence', entry.sequence)
+    .order('sequence', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+
+  const refTime = prevPublished?.published_at || new Date().toISOString();
+  await recalculateSubsequentScheduleEntries(entry.schedule_id, entry.sequence, refTime);
+
+  return { success: true, entry: data };
 };
 
 export const retryScheduleEntryById = async (entryId, userId) => {

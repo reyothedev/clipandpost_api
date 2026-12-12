@@ -23,18 +23,24 @@ app.use(
 const morganFormat = config.isProduction ? 'combined' : 'dev';
 app.use(morgan(morganFormat));
 
-// Body parsing
-app.use(express.json());
+// Body parsing (preserve rawBody for Meta X-Hub-Signature-256 verification)
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 app.use(express.urlencoded({ extended: true }));
 
 // API routes
 app.use('/api', apiRoutes);
 
-// Forward /dashboard and root requests on the API server to the frontend
+// Forward /dashboard and /app/dashboard requests on the API server to the frontend
 app.get('/dashboard', (req, res) => {
   const base = config.frontendUrl || 'http://localhost:3000';
   const query = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
-  return res.redirect(`${base.replace(/\/+$/, '')}/dashboard${query}`);
+  return res.redirect(`${base.replace(/\/+$/, '')}/app/dashboard${query}`);
 });
 
 // Catch 404 for unknown routes

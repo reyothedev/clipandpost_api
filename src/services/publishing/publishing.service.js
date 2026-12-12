@@ -5,6 +5,8 @@ import {
   pauseUserSchedules,
   updateScheduleEntry,
   syncScheduleCompletion,
+  recalculateSubsequentScheduleEntries,
+  markSubsequentEntriesBlocked,
 } from "../supabase/db.service.js";
 import {
   checkR2ObjectExists,
@@ -229,6 +231,7 @@ export const publishClaimedEntry = async (entry, schedule = null) => {
             last_error_code: null,
             last_error_message: null,
           });
+          await recalculateSubsequentScheduleEntries(activeSchedule.id, entry.sequence, new Date().toISOString());
           await syncScheduleCompletion(activeSchedule.id);
           return {
             success: true,
@@ -291,6 +294,7 @@ export const publishClaimedEntry = async (entry, schedule = null) => {
       locked_by: null,
     });
 
+    await recalculateSubsequentScheduleEntries(activeSchedule.id, entry.sequence, new Date().toISOString());
     await syncScheduleCompletion(activeSchedule.id);
     logPublishEvent("info", "publish_succeeded", {
       entryId: entry.id,
@@ -661,6 +665,7 @@ export const pollAndFinalizeProcessingEntry = async (entry) => {
       locked_by: null,
     });
 
+    await recalculateSubsequentScheduleEntries(entry.schedule_id, entry.sequence, new Date().toISOString());
     await syncScheduleCompletion(entry.schedule_id);
     logPublishEvent("info", "async_publish_succeeded", {
       entryId: entry.id,
