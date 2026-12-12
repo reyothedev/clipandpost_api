@@ -259,18 +259,20 @@ async function resolveVerifiedGatedFlow({
     return { handled: true, action: 'expired', gatedContentSent: false };
   }
 
-  const capability = await checkCapability(automation.user_id);
+  const targetAccountId =
+    instagramAccountId || automation.instagram_account_id || null;
+  const capability = await checkCapability(automation.user_id, targetAccountId);
   if (!capability.supported) {
     return { handled: false, reason: capability.reason || 'UNSUPPORTED_CAPABILITY', error: capability.limitation };
   }
 
-  const resolvedAccount = account || (await getAccountToken(automation.user_id));
+  const resolvedAccount =
+    account || (await getAccountToken(automation.user_id, targetAccountId));
   if (!resolvedAccount?.access_token) {
     return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
   }
 
-  const targetAccountId =
-    instagramAccountId || automation.instagram_account_id || resolvedAccount.instagram_user_id;
+  const resolvedTargetAccountId = targetAccountId || resolvedAccount.instagram_user_id;
   const followerCheck = await verifyFollower({
     igsid: igScopedUserId,
     accessToken: resolvedAccount.access_token,
@@ -280,7 +282,7 @@ async function resolveVerifiedGatedFlow({
     if (interactionType === 'keyword_dm' && followerCheck.code === 'META_230') {
       const introMessage = buildInitialIntroPayload({ automation });
       const introRes = await sendDm({
-        igAccountId: targetAccountId,
+        igAccountId: resolvedTargetAccountId,
         accessToken: resolvedAccount.access_token,
         recipient: { id: igScopedUserId },
         message: introMessage,
@@ -476,7 +478,10 @@ export async function processCommentFollowGate({
     return { handled: false, reason: 'NO_MATCHING_AUTOMATION' };
   }
 
-  const account = await getAccountToken(matched.user_id);
+  const account = await getAccountToken(
+    matched.user_id,
+    matched.instagram_account_id || instagramAccountId
+  );
   if (!account?.access_token) {
     return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
   }
@@ -625,7 +630,10 @@ export async function processKeywordDmWebhook({
 
     if (pendingAutomation?.status === 'active' && fg?.enabled) {
       if (pending.status === 'awaiting_email') {
-        const account = await getAccountToken(pendingAutomation.user_id);
+        const account = await getAccountToken(
+          pendingAutomation.user_id,
+          pendingAutomation.instagram_account_id || instagramAccountId
+        );
         if (!account?.access_token) {
           return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
         }
@@ -687,7 +695,10 @@ export async function processKeywordDmWebhook({
     return { handled: false, reason: 'NO_MATCHING_AUTOMATION' };
   }
 
-  const account = await getAccountToken(matched.user_id);
+  const account = await getAccountToken(
+    matched.user_id,
+    matched.instagram_account_id || instagramAccountId
+  );
   if (!account?.access_token) {
     return { handled: false, reason: 'MISSING_ACCESS_TOKEN' };
   }

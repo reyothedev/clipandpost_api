@@ -1,6 +1,7 @@
 import { getSupabaseAdminClient as getSupabaseClient } from "../../config/supabase.js";
 import {
   getConnectedInstagramAccountWithToken,
+  getOwnedInstagramAccountRecord,
   markInstagramAccountStatus,
   pauseUserSchedules,
   updateScheduleEntry,
@@ -59,6 +60,50 @@ const computeNextRetryAt = (attemptCount) => {
   return new Date(Date.now() + delaySeconds * 1000).toISOString();
 };
 
+const resolvePublishingAccount = async (client, { userId, projectId, entry, activeSchedule }) => {
+  let targetAccountId = entry?.instagram_account_id || activeSchedule?.instagram_account_id || null;
+  if (!targetAccountId && projectId) {
+    const { data: proj } = await client
+      .from("projects")
+      .select("instagram_account_id")
+      .eq("id", projectId)
+      .eq("user_id", userId)
+      .maybeSingle();
+    targetAccountId = proj?.instagram_account_id || null;
+  }
+
+  const igAccount = await getConnectedInstagramAccountWithToken(userId, targetAccountId);
+  if (!igAccount) {
+    const record = targetAccountId
+      ? await getOwnedInstagramAccountRecord(userId, targetAccountId)
+      : null;
+    await pauseUserSchedules(userId, targetAccountId || null);
+    const label = record?.username ? ` (@${record.username})` : "";
+    throw new MetaPublishError(
+      `Instagram account${label} is disconnected. Pending schedules for this account have been paused.`,
+      {
+        code: "ACCOUNT_DISCONNECTED",
+        retryable: false,
+      },
+    );
+  }
+
+  if (igAccount.token_expires_at && new Date(igAccount.token_expires_at) <= new Date()) {
+    await markInstagramAccountStatus(igAccount.id, "expired");
+    await pauseUserSchedules(userId, igAccount.id);
+    throw new MetaPublishError(
+      `Instagram connection expired for @${igAccount.username}. Please reconnect that account.`,
+      {
+        code: "TOKEN_EXPIRED",
+        retryable: false,
+        tokenExpired: true,
+      },
+    );
+  }
+
+  return igAccount;
+};
+
 export const publishClaimedEntry = async (entry, schedule = null) => {
   const client = getSupabaseClient();
   const attemptCount = (entry.attempt_count || 0) + 1;
@@ -84,33 +129,12 @@ export const publishClaimedEntry = async (entry, schedule = null) => {
     const userId = entry.user_id || activeSchedule.user_id;
     const projectId = entry.project_id || activeSchedule.project_id;
 
-    const igAccount = await getConnectedInstagramAccountWithToken(userId);
-    if (!igAccount) {
-      await pauseUserSchedules(userId);
-      throw new MetaPublishError(
-        "No connected Instagram account found. Pending schedules have been paused.",
-        {
-          code: "ACCOUNT_DISCONNECTED",
-          retryable: false,
-        },
-      );
-    }
-
-    if (
-      igAccount.token_expires_at &&
-      new Date(igAccount.token_expires_at) <= new Date()
-    ) {
-      await markInstagramAccountStatus(igAccount.id, "expired");
-      await pauseUserSchedules(userId);
-      throw new MetaPublishError(
-        "Instagram access token has expired. Please reconnect your account.",
-        {
-          code: "TOKEN_EXPIRED",
-          retryable: false,
-          tokenExpired: true,
-        },
-      );
-    }
+    const igAccount = await resolvePublishingAccount(client, {
+      userId,
+      projectId,
+      entry,
+      activeSchedule,
+    });
 
     const { data: clipRow, error: clipErr } = await client
       .from("project_clips")
@@ -313,9 +337,10 @@ export const publishClaimedEntry = async (entry, schedule = null) => {
     if (tokenExpired && entry.user_id) {
       const igAcc = await getConnectedInstagramAccountWithToken(
         entry.user_id,
+        entry.instagram_account_id || null,
       ).catch(() => null);
       if (igAcc?.id) await markInstagramAccountStatus(igAcc.id, "expired");
-      await pauseUserSchedules(entry.user_id);
+      await pauseUserSchedules(entry.user_id, entry.instagram_account_id || igAcc?.id || null);
     }
 
     const shouldRetry = retryable && attemptCount < maxAttempts;
@@ -377,33 +402,12 @@ export const initiateAsyncPublish = async (entry, schedule = null) => {
     const userId = entry.user_id || activeSchedule.user_id;
     const projectId = entry.project_id || activeSchedule.project_id;
 
-    const igAccount = await getConnectedInstagramAccountWithToken(userId);
-    if (!igAccount) {
-      await pauseUserSchedules(userId);
-      throw new MetaPublishError(
-        "No connected Instagram account found. Pending schedules have been paused.",
-        {
-          code: "ACCOUNT_DISCONNECTED",
-          retryable: false,
-        },
-      );
-    }
-
-    if (
-      igAccount.token_expires_at &&
-      new Date(igAccount.token_expires_at) <= new Date()
-    ) {
-      await markInstagramAccountStatus(igAccount.id, "expired");
-      await pauseUserSchedules(userId);
-      throw new MetaPublishError(
-        "Instagram access token has expired. Please reconnect your account.",
-        {
-          code: "TOKEN_EXPIRED",
-          retryable: false,
-          tokenExpired: true,
-        },
-      );
-    }
+    const igAccount = await resolvePublishingAccount(client, {
+      userId,
+      projectId,
+      entry,
+      activeSchedule,
+    });
 
     const { data: clipRow, error: clipErr } = await client
       .from("project_clips")
@@ -527,9 +531,10 @@ export const initiateAsyncPublish = async (entry, schedule = null) => {
     if (tokenExpired && entry.user_id) {
       const igAcc = await getConnectedInstagramAccountWithToken(
         entry.user_id,
+        entry.instagram_account_id || null,
       ).catch(() => null);
       if (igAcc?.id) await markInstagramAccountStatus(igAcc.id, "expired");
-      await pauseUserSchedules(entry.user_id);
+      await pauseUserSchedules(entry.user_id, entry.instagram_account_id || igAcc?.id || null);
     }
 
     const shouldRetry = retryable && attemptCount < maxAttempts;
@@ -571,16 +576,12 @@ export const pollAndFinalizeProcessingEntry = async (entry) => {
   const maxAttempts = entry.max_attempts || MAX_DEFAULT_ATTEMPTS;
 
   try {
-    const igAccount = await getConnectedInstagramAccountWithToken(
-      entry.user_id,
-    );
-    if (!igAccount) {
-      await pauseUserSchedules(entry.user_id);
-      throw new MetaPublishError("Instagram account disconnected.", {
-        code: "ACCOUNT_DISCONNECTED",
-        retryable: false,
-      });
-    }
+    const igAccount = await resolvePublishingAccount(getSupabaseClient(), {
+      userId: entry.user_id,
+      projectId: entry.project_id,
+      entry,
+      activeSchedule: null,
+    });
 
     const { statusCode, statusDetail, httpStatus, rawResponse } =
       await getContainerStatus({

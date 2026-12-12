@@ -8,7 +8,7 @@ import { deleteProjectR2Files } from '../services/storage/r2.service.js';
 
 export const saveProject = async (req, res, next) => {
   try {
-    const { id, name, description, status, clipDurationSeconds } = req.body || {};
+    const { id, name, description, status, clipDurationSeconds, instagramAccountId } = req.body || {};
     if (!id || !name) {
       return res.status(400).json({ success: false, error: 'Project id and name are required.' });
     }
@@ -18,10 +18,14 @@ export const saveProject = async (req, res, next) => {
       name,
       description,
       status,
-      clipDurationSeconds
+      clipDurationSeconds,
+      instagramAccountId
     });
     return res.json(result);
   } catch (err) {
+    if (err.message?.includes('Instagram account')) {
+      return res.status(400).json({ success: false, error: err.message });
+    }
     return next(err);
   }
 };

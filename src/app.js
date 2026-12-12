@@ -36,11 +36,11 @@ app.use(express.urlencoded({ extended: true }));
 // API routes
 app.use('/api', apiRoutes);
 
-// Forward /dashboard and /app/dashboard requests on the API server to the frontend
+// Forward /dashboard requests on the API server to the frontend root
 app.get('/dashboard', (req, res) => {
   const base = config.frontendUrl || 'http://localhost:3000';
   const query = req.url.includes('?') ? req.url.slice(req.url.indexOf('?')) : '';
-  return res.redirect(`${base.replace(/\/+$/, '')}/app/dashboard${query}`);
+  return res.redirect(`${base.replace(/\/+$/, '')}/${query}`);
 });
 
 // Catch 404 for unknown routes

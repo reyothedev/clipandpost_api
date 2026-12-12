@@ -31,6 +31,9 @@ export const saveSchedule = async (req, res, next) => {
     const result = await persistSchedule({ ...schedule, userId: req.userId }, entries || []);
     return res.json({ success: true, schedule: result.schedule, entries: result.entries });
   } catch (err) {
+    if (err.message?.includes('Instagram account') || err.message?.includes('Missing required') || err.message?.includes('interval')) {
+      return res.status(400).json({ success: false, error: err.message });
+    }
     return next(err);
   }
 };

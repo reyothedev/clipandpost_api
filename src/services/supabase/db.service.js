@@ -2,6 +2,34 @@ import { getSupabaseAdminClient as getSupabaseClient, isSupabaseConfigured } fro
 import { encryptToken, decryptToken } from '../encryption/tokenCrypto.service.js';
 import { DEFAULT_SANDBOX_USER_ID } from '../../middleware/auth.middleware.js';
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+const isMissingColumnError = (err) => {
+  const code = String(err?.code || '');
+  const msg = String(err?.message || '');
+  return code === '42703' || code === 'PGRST204' || /column .* does not exist/i.test(msg) || /could not find the .* column/i.test(msg);
+};
+
+export const getOwnedInstagramAccountRecord = async (userId, accountIdentifier = null) => {
+  if (!isSupabaseConfigured() || !userId) return null;
+  try {
+    const client = getSupabaseClient();
+    let query = client.from('instagram_accounts').select('*').eq('user_id', userId);
+    if (accountIdentifier) {
+      const idStr = String(accountIdentifier).trim();
+      query = UUID_RE.test(idStr)
+        ? query.eq('id', idStr)
+        : query.eq('instagram_user_id', idStr);
+    } else {
+      query = query.eq('status', 'connected').order('updated_at', { ascending: false }).limit(1);
+    }
+    const { data, error } = await query.maybeSingle();
+    return error ? null : data || null;
+  } catch {
+    return null;
+  }
+};
+
 export const persistProject = async (projectData) => {
   const {
     id,
@@ -9,7 +37,8 @@ export const persistProject = async (projectData) => {
     name,
     description = '',
     status = 'draft',
-    clipDurationSeconds = 60
+    clipDurationSeconds = 60,
+    instagramAccountId = undefined
   } = projectData;
 
   if (!id || !userId || !name) {
@@ -19,23 +48,47 @@ export const persistProject = async (projectData) => {
     throw new Error('Supabase credentials are not configured.');
   }
 
+  let resolvedAccountUuid;
+  if (instagramAccountId !== undefined) {
+    if (!instagramAccountId) {
+      resolvedAccountUuid = null;
+    } else {
+      const owned = await getOwnedInstagramAccountRecord(userId, instagramAccountId);
+      if (!owned) {
+        throw new Error('Selected Instagram account was not found for your account.');
+      }
+      resolvedAccountUuid = owned.id;
+    }
+  }
+
   const now = new Date().toISOString();
-  const { data, error } = await getSupabaseClient()
+  const basePayload = {
+    id,
+    user_id: userId,
+    name: String(name).trim(),
+    description: description || '',
+    status,
+    clip_duration_seconds: Number(clipDurationSeconds) || 60,
+    updated_at: now
+  };
+  if (resolvedAccountUuid !== undefined) {
+    basePayload.instagram_account_id = resolvedAccountUuid;
+  }
+
+  let { data, error } = await getSupabaseClient()
     .from('projects')
-    .upsert(
-      {
-        id,
-        user_id: userId,
-        name: String(name).trim(),
-        description: description || '',
-        status,
-        clip_duration_seconds: Number(clipDurationSeconds) || 60,
-        updated_at: now
-      },
-      { onConflict: 'id' }
-    )
+    .upsert(basePayload, { onConflict: 'id' })
     .select()
     .single();
+
+  if (error && isMissingColumnError(error) && 'instagram_account_id' in basePayload) {
+    delete basePayload.instagram_account_id;
+    ({ data, error } = await getSupabaseClient()
+      .from('projects')
+      .upsert(basePayload, { onConflict: 'id' })
+      .select()
+      .single());
+  }
 
   if (error) {
     throw new Error(`Failed to save project in Supabase: ${error.message}`);
@@ -46,13 +99,79 @@ export const persistProject = async (projectData) => {
 export const fetchProjects = async (userId = null) => {
   if (!isSupabaseConfigured()) return [];
   try {
-    let query = getSupabaseClient()
+    const client = getSupabaseClient();
+    let projQuery = client
       .from('projects')
       .select('*')
       .order('created_at', { ascending: false });
-    if (userId) query = query.eq('user_id', userId);
-    const { data, error } = await query;
-    return error ? [] : data || [];
+    let clipsQuery = client
+      .from('project_clips')
+      .select('project_id, file_size, duration, storage_key, uploaded_at')
+      .order('uploaded_at', { ascending: true });
+    let schedQuery = client
+      .from('schedules')
+      .select('project_id, status, thumbnail_storage_key');
+
+    let accQuery = client
+      .from('instagram_accounts')
+      .select('id, instagram_user_id, username');
+
+    if (userId) {
+      projQuery = projQuery.eq('user_id', userId);
+      clipsQuery = clipsQuery.eq('user_id', userId);
+      schedQuery = schedQuery.eq('user_id', userId);
+      accQuery = accQuery.eq('user_id', userId);
+    }
+
+    const [
+      { data: projectRows, error },
+      { data: clipRows },
+      { data: scheduleRows },
+      { data: accountRows },
+    ] = await Promise.all([projQuery, clipsQuery, schedQuery, accQuery]);
+
+    if (error) return [];
+
+    const accountById = new Map((accountRows || []).map((a) => [a.id, a]));
+
+    const clipsByProject = new Map();
+    for (const c of clipRows || []) {
+      const entry = clipsByProject.get(c.project_id) || {
+        clipCount: 0,
+        totalClipSize: 0,
+        totalDuration: 0,
+        firstClipKey: null,
+      };
+      entry.clipCount += 1;
+      entry.totalClipSize += Number(c.file_size) || 0;
+      entry.totalDuration += Number(c.duration) || 0;
+      if (!entry.firstClipKey && c.storage_key) {
+        entry.firstClipKey = c.storage_key;
+      }
+      clipsByProject.set(c.project_id, entry);
+    }
+
+    const scheduleByProject = new Map(
+      (scheduleRows || []).map((s) => [s.project_id, s])
+    );
+
+    return (projectRows || []).map((p) => {
+      const clipStats = clipsByProject.get(p.id);
+      const sched = scheduleByProject.get(p.id);
+      const acc = p.instagram_account_id ? accountById.get(p.instagram_account_id) : null;
+      return {
+        ...p,
+        instagram_account_id: p.instagram_account_id || null,
+        instagram_user_id: acc?.instagram_user_id || null,
+        instagram_username: acc?.username || null,
+        clipCount: clipStats?.clipCount || 0,
+        totalClipSize: clipStats?.totalClipSize || 0,
+        totalDuration: clipStats?.totalDuration || 0,
+        firstClipKey: clipStats?.firstClipKey || null,
+        thumbnailStorageKey: sched?.thumbnail_storage_key || null,
+        scheduleStatus: sched?.status || null,
+      };
+    });
   } catch {
     return [];
   }
@@ -175,6 +294,7 @@ export const persistSchedule = async (scheduleData, entriesData = []) => {
     id,
     userId,
     projectId,
+    instagramAccountId = null,
     startDate,
     startTime,
     intervalValue,
@@ -198,31 +318,67 @@ export const persistSchedule = async (scheduleData, entriesData = []) => {
   }
 
   const client = getSupabaseClient();
+  let resolvedAccountUuid = null;
+  if (instagramAccountId) {
+    const owned = await getOwnedInstagramAccountRecord(userId, instagramAccountId);
+    if (!owned) {
+      throw new Error('Selected Instagram account was not found for your account.');
+    }
+    if (owned.status !== 'connected') {
+      throw new Error(`Instagram account @${owned.username} is disconnected or expired. Please reconnect it before scheduling.`);
+    }
+    resolvedAccountUuid = owned.id;
+  } else {
+    const { data: projRow } = await client
+      .from('projects')
+      .select('instagram_account_id')
+      .eq('id', projectId)
+      .eq('user_id', userId)
+      .maybeSingle();
+    if (projRow?.instagram_account_id) {
+      resolvedAccountUuid = projRow.instagram_account_id;
+    } else {
+      const primary = await getOwnedInstagramAccountRecord(userId, null);
+      resolvedAccountUuid = primary?.id || null;
+    }
+  }
+
   const now = new Date().toISOString();
   const scheduleId = id || `sch_${projectId}_${Date.now()}`;
 
-  const { data: savedSchedule, error: schedErr } = await client
+  const schedulePayload = {
+    id: scheduleId,
+    user_id: userId,
+    project_id: projectId,
+    start_date: startDate,
+    start_time: startTime,
+    interval_value: Number(intervalValue),
+    interval_unit: intervalUnit,
+    timezone,
+    caption: caption || '',
+    thumbnail_storage_key: thumbnailStorageKey || null,
+    thumbnail_metadata: thumbnailMetadata || {},
+    status,
+    updated_at: now
+  };
+  if (resolvedAccountUuid) {
+    schedulePayload.instagram_account_id = resolvedAccountUuid;
+  }
+
+  let { data: savedSchedule, error: schedErr } = await client
     .from('schedules')
-    .upsert(
-      {
-        id: scheduleId,
-        user_id: userId,
-        project_id: projectId,
-        start_date: startDate,
-        start_time: startTime,
-        interval_value: Number(intervalValue),
-        interval_unit: intervalUnit,
-        timezone,
-        caption: caption || '',
-        thumbnail_storage_key: thumbnailStorageKey || null,
-        thumbnail_metadata: thumbnailMetadata || {},
-        status,
-        updated_at: now
-      },
-      { onConflict: 'project_id' }
-    )
+    .upsert(schedulePayload, { onConflict: 'project_id' })
     .select()
     .single();
+
+  if (schedErr && isMissingColumnError(schedErr) && 'instagram_account_id' in schedulePayload) {
+    delete schedulePayload.instagram_account_id;
+    ({ data: savedSchedule, error: schedErr } = await client
+      .from('schedules')
+      .upsert(schedulePayload, { onConflict: 'project_id' })
+      .select()
+      .single());
+  }
 
   if (schedErr) {
     throw new Error(`Failed to save schedule in Supabase: ${schedErr.message}`);
@@ -252,6 +408,7 @@ export const persistSchedule = async (scheduleData, entriesData = []) => {
       schedule_id: activeScheduleId,
       user_id: userId,
       project_id: projectId,
+      instagram_account_id: resolvedAccountUuid,
       clip_id: e.clipId,
       clip_name: e.clipName || `Clip ${idx + 1}`,
       scheduled_at: e.scheduledAt,
@@ -312,14 +469,31 @@ export const deleteScheduleByProjectId = async (projectId, userId = null) => {
 export const fetchAllSchedules = async (userId = null) => {
   if (!isSupabaseConfigured()) return [];
   try {
-    let query = getSupabaseClient()
+    const client = getSupabaseClient();
+    let query = client
       .from('schedules')
-      .select('*, schedule_entries(id, clip_id, clip_name, scheduled_at, sequence, status)')
+      .select(
+        '*, schedule_entries(id, clip_id, clip_name, scheduled_at, sequence, status, published_at, instagram_account_id, instagram_media_id, instagram_permalink, last_error_message, last_error_code, attempt_count, max_attempts, next_retry_at, resolved_caption)'
+      )
       .order('created_at', { ascending: false });
     if (userId) query = query.eq('user_id', userId);
 
-    const { data, error } = await query;
+    let projQuery = client.from('projects').select('id, name');
+    let accQuery = client.from('instagram_accounts').select('id, instagram_user_id, username');
+    if (userId) {
+      projQuery = projQuery.eq('user_id', userId);
+      accQuery = accQuery.eq('user_id', userId);
+    }
+
+    const [{ data, error }, { data: projectRows }, { data: accountRows }] = await Promise.all([
+      query,
+      projQuery,
+      accQuery,
+    ]);
     if (error) return [];
+
+    const projectNameMap = new Map((projectRows || []).map((p) => [p.id, p.name]));
+    const accountMap = new Map((accountRows || []).map((a) => [a.id, a]));
 
     return (data || []).map((s) => {
       const entries = (s.schedule_entries || []).sort((a, b) => a.sequence - b.sequence);
@@ -330,16 +504,27 @@ export const fetchAllSchedules = async (userId = null) => {
         entries.find((e) => pendingStatuses.has(e.status) && new Date(e.scheduled_at) > now) ||
         entries.find((e) => pendingStatuses.has(e.status)) ||
         null;
+      const acc = s.instagram_account_id ? accountMap.get(s.instagram_account_id) : null;
 
       return {
         id: s.id,
         projectId: s.project_id,
+        projectName: projectNameMap.get(s.project_id) || null,
+        instagramAccountId: s.instagram_account_id || null,
+        instagramUserId: acc?.instagram_user_id || null,
+        instagramUsername: acc?.username || null,
         status: s.status,
         clipCount: entries.length,
         publishedCount: entries.filter((e) => e.status === 'published').length,
         failedCount: entries.filter((e) => e.status === 'failed').length,
         pendingCount: entries.filter((e) => pendingStatuses.has(e.status) || e.status === 'processing').length,
-        entries,
+        entries: entries.map((e) => {
+          const entryAcc = e.instagram_account_id ? accountMap.get(e.instagram_account_id) : acc;
+          return {
+            ...e,
+            instagram_username: entryAcc?.username || null,
+          };
+        }),
         intervalValue: s.interval_value,
         intervalUnit: s.interval_unit,
         firstScheduledAt: firstEntry ? firstEntry.scheduled_at : null,
@@ -355,18 +540,36 @@ export const fetchAllSchedules = async (userId = null) => {
   }
 };
 
+const IG_PUBLIC_COLS_WITH_TYPE =
+  'id, user_id, platform, instagram_user_id, username, account_name, account_type, profile_picture_url, status, token_expires_at, created_at, updated_at';
+const IG_PUBLIC_COLS_LEGACY =
+  'id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, token_expires_at, created_at, updated_at';
+
+const normalizePublicAccount = (row) =>
+  row ? { ...row, account_type: row.account_type || 'PROFESSIONAL' } : null;
+
 export const getConnectedInstagramAccount = async (userId = DEFAULT_SANDBOX_USER_ID) => {
   if (!isSupabaseConfigured()) return null;
   try {
-    const { data, error } = await getSupabaseClient()
+    let { data, error } = await getSupabaseClient()
       .from('instagram_accounts')
-      .select('id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, token_expires_at, created_at, updated_at')
+      .select(IG_PUBLIC_COLS_WITH_TYPE)
       .eq('user_id', userId)
       .eq('status', 'connected')
       .order('updated_at', { ascending: false })
       .limit(1)
       .maybeSingle();
-    return error ? null : data;
+    if (error && isMissingColumnError(error)) {
+      ({ data, error } = await getSupabaseClient()
+        .from('instagram_accounts')
+        .select(IG_PUBLIC_COLS_LEGACY)
+        .eq('user_id', userId)
+        .eq('status', 'connected')
+        .order('updated_at', { ascending: false })
+        .limit(1)
+        .maybeSingle());
+    }
+    return error ? null : normalizePublicAccount(data);
   } catch {
     return null;
   }
@@ -375,32 +578,77 @@ export const getConnectedInstagramAccount = async (userId = DEFAULT_SANDBOX_USER
 export const getConnectedInstagramAccounts = async (userId = DEFAULT_SANDBOX_USER_ID) => {
   if (!isSupabaseConfigured()) return [];
   try {
-    const { data, error } = await getSupabaseClient()
+    let { data, error } = await getSupabaseClient()
       .from('instagram_accounts')
-      .select('id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, token_expires_at, created_at, updated_at')
+      .select(IG_PUBLIC_COLS_WITH_TYPE)
       .eq('user_id', userId)
       .eq('status', 'connected')
       .order('updated_at', { ascending: false });
-    return error ? [] : data || [];
+    if (error && isMissingColumnError(error)) {
+      ({ data, error } = await getSupabaseClient()
+        .from('instagram_accounts')
+        .select(IG_PUBLIC_COLS_LEGACY)
+        .eq('user_id', userId)
+        .eq('status', 'connected')
+        .order('updated_at', { ascending: false }));
+    }
+    return error ? [] : (data || []).map(normalizePublicAccount);
   } catch {
     return [];
   }
 };
 
-export const getConnectedInstagramAccountWithToken = async (userId = DEFAULT_SANDBOX_USER_ID) => {
-  if (!isSupabaseConfigured()) return null;
+export const getDisconnectedInstagramAccounts = async (userId = DEFAULT_SANDBOX_USER_ID) => {
+  if (!isSupabaseConfigured()) return [];
   try {
-    const { data, error } = await getSupabaseClient()
+    let { data, error } = await getSupabaseClient()
+      .from('instagram_accounts')
+      .select('id, user_id, platform, instagram_user_id, username, account_name, account_type, profile_picture_url, status, created_at, updated_at')
+      .eq('user_id', userId)
+      .neq('status', 'connected')
+      .order('updated_at', { ascending: false });
+    if (error && isMissingColumnError(error)) {
+      ({ data, error } = await getSupabaseClient()
+        .from('instagram_accounts')
+        .select('id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, created_at, updated_at')
+        .eq('user_id', userId)
+        .neq('status', 'connected')
+        .order('updated_at', { ascending: false }));
+    }
+    return error ? [] : (data || []).map(normalizePublicAccount);
+  } catch {
+    return [];
+  }
+};
+
+export const getConnectedInstagramAccountWithToken = async (
+  userId = DEFAULT_SANDBOX_USER_ID,
+  accountIdentifier = null
+) => {
+  if (!isSupabaseConfigured() || !userId) return null;
+  try {
+    let query = getSupabaseClient()
       .from('instagram_accounts')
       .select('*')
       .eq('user_id', userId)
-      .eq('status', 'connected')
-      .order('updated_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
+      .eq('status', 'connected');
+
+    if (accountIdentifier) {
+      const idStr = String(accountIdentifier).trim();
+      query = UUID_RE.test(idStr)
+        ? query.eq('id', idStr)
+        : query.eq('instagram_user_id', idStr);
+    } else {
+      query = query.order('updated_at', { ascending: false }).limit(1);
+    }
+
+    const { data, error } = await query.maybeSingle();
 
     if (error || !data || !data.access_token) return null;
-    return { ...data, access_token: decryptToken(data.access_token) };
+    return {
+      ...normalizePublicAccount(data),
+      access_token: decryptToken(data.access_token),
+    };
   } catch {
     return null;
   }
@@ -411,33 +659,78 @@ export const saveConnectedInstagramAccount = async ({
   instagramUserId,
   username,
   accountName = '',
+  accountType = 'PROFESSIONAL',
   profilePictureUrl = '',
   accessToken,
   tokenExpiresAt = null
 }) => {
   if (!isSupabaseConfigured()) return { success: false, error: 'Supabase is not configured.' };
   try {
-    const { data, error } = await getSupabaseClient()
+    const normalizedInstagramId = String(instagramUserId);
+    const { data: existingOtherOwner, error: ownerLookupError } = await getSupabaseClient()
       .from('instagram_accounts')
-      .upsert(
-        {
-          user_id: userId,
-          platform: 'instagram',
-          instagram_user_id: String(instagramUserId),
-          username: String(username),
-          account_name: accountName || username,
-          profile_picture_url: profilePictureUrl || '',
-          access_token: encryptToken(accessToken),
-          token_expires_at: tokenExpiresAt,
-          status: 'connected',
-          updated_at: new Date().toISOString()
-        },
-        { onConflict: 'user_id,instagram_user_id' }
-      )
-      .select('id, user_id, platform, instagram_user_id, username, account_name, profile_picture_url, status, token_expires_at, created_at, updated_at')
+      .select('id, user_id, instagram_user_id, status')
+      .eq('instagram_user_id', normalizedInstagramId)
+      .neq('user_id', userId)
+      .limit(1)
+      .maybeSingle();
+
+    if (ownerLookupError) {
+      return {
+        success: false,
+        error: 'Unable to verify Instagram account availability. Please try again.'
+      };
+    }
+
+    if (existingOtherOwner) {
+      return {
+        success: false,
+        code: 'ACCOUNT_ALREADY_LINKED',
+        error: 'This Instagram account is already linked to another ClipAndPost account.'
+      };
+    }
+
+    const upsertPayload = {
+      user_id: userId,
+      platform: 'instagram',
+      instagram_user_id: normalizedInstagramId,
+      username: String(username),
+      account_name: accountName || username,
+      account_type: String(accountType || 'PROFESSIONAL'),
+      profile_picture_url: profilePictureUrl || '',
+      access_token: encryptToken(accessToken),
+      token_expires_at: tokenExpiresAt,
+      status: 'connected',
+      updated_at: new Date().toISOString()
+    };
+
+    let { data, error } = await getSupabaseClient()
+      .from('instagram_accounts')
+      .upsert(upsertPayload, { onConflict: 'user_id,instagram_user_id' })
+      .select(IG_PUBLIC_COLS_WITH_TYPE)
       .single();
 
-    return error ? { success: false, error: error.message } : { success: true, account: data };
+    if (error && isMissingColumnError(error)) {
+      delete upsertPayload.account_type;
+      ({ data, error } = await getSupabaseClient()
+        .from('instagram_accounts')
+        .upsert(upsertPayload, { onConflict: 'user_id,instagram_user_id' })
+        .select(IG_PUBLIC_COLS_LEGACY)
+        .single());
+    }
+
+    if (error) {
+      if (error.code === '23505') {
+        return {
+          success: false,
+          code: 'ACCOUNT_ALREADY_LINKED',
+          error: 'This Instagram account is already linked to another ClipAndPost account.'
+        };
+      }
+      return { success: false, error: error.message };
+    }
+
+    return { success: true, account: normalizePublicAccount(data) };
   } catch (err) {
     return { success: false, error: err.message };
   }
@@ -455,10 +748,22 @@ export const markInstagramAccountStatus = async (accountId, status) => {
   }
 };
 
-export const pauseUserSchedules = async (userId) => {
+export const pauseUserSchedules = async (userId, instagramAccountUuid = null) => {
   if (!isSupabaseConfigured() || !userId) return;
   try {
-    await getSupabaseClient()
+    const client = getSupabaseClient();
+    if (instagramAccountUuid) {
+      const { error } = await client
+        .from('schedules')
+        .update({ status: 'paused', updated_at: new Date().toISOString() })
+        .eq('user_id', userId)
+        .eq('instagram_account_id', instagramAccountUuid)
+        .eq('status', 'scheduled');
+      if (!error) return;
+      if (!isMissingColumnError(error)) return;
+    }
+
+    await client
       .from('schedules')
       .update({ status: 'paused', updated_at: new Date().toISOString() })
       .eq('user_id', userId)
@@ -468,18 +773,44 @@ export const pauseUserSchedules = async (userId) => {
   }
 };
 
-export const disconnectInstagramAccount = async (userId = DEFAULT_SANDBOX_USER_ID, instagramUserId = null) => {
+export const disconnectInstagramAccount = async (userId = DEFAULT_SANDBOX_USER_ID, accountIdentifier = null) => {
   if (!isSupabaseConfigured()) return { success: true };
   try {
-    let query = getSupabaseClient()
+    const client = getSupabaseClient();
+    let targetAccountUuid = null;
+    if (accountIdentifier) {
+      const owned = await getOwnedInstagramAccountRecord(userId, accountIdentifier);
+      if (!owned) {
+        return { success: false, error: 'Instagram account not found for your account.' };
+      }
+      targetAccountUuid = owned.id;
+    }
+
+    let query = client
       .from('instagram_accounts')
       .update({ status: 'disconnected', access_token: '', updated_at: new Date().toISOString() })
       .eq('user_id', userId);
-    if (instagramUserId) query = query.eq('instagram_user_id', instagramUserId);
+    if (targetAccountUuid) {
+      query = query.eq('id', targetAccountUuid);
+    }
 
     const { error } = await query;
     if (error) return { success: false, error: error.message };
-    await pauseUserSchedules(userId);
+
+    if (targetAccountUuid) {
+      await pauseUserSchedules(userId, targetAccountUuid);
+      const remaining = await getConnectedInstagramAccounts(userId);
+      if (remaining.length === 0) {
+        await client
+          .from('schedules')
+          .update({ status: 'paused', updated_at: new Date().toISOString() })
+          .eq('user_id', userId)
+          .is('instagram_account_id', null)
+          .eq('status', 'scheduled');
+      }
+    } else {
+      await pauseUserSchedules(userId);
+    }
     return { success: true };
   } catch (err) {
     return { success: false, error: err.message };

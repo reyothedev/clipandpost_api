@@ -6,6 +6,7 @@ import { DEFAULT_SANDBOX_USER_ID } from "../middleware/auth.middleware.js";
 import {
   saveConnectedInstagramAccount,
   getConnectedInstagramAccounts as fetchConnectedAccountsForUser,
+  getDisconnectedInstagramAccounts as fetchDisconnectedAccountsForUser,
   getConnectedInstagramAccountWithToken,
   disconnectInstagramAccount,
 } from "../services/supabase/db.service.js";
@@ -57,6 +58,13 @@ const verifyOAuthUserBinding = (cookieVal, state) => {
   return DEFAULT_SANDBOX_USER_ID;
 };
 
+const ALLOWED_RETURN_PATHS = new Set(["/", "/settings"]);
+
+const sanitizeReturnPath = (rawPath) => {
+  const clean = typeof rawPath === "string" ? rawPath.trim() : "";
+  return ALLOWED_RETURN_PATHS.has(clean) ? clean : "/";
+};
+
 /**
  * Initiates the Instagram OAuth authorization flow.
  * GET /api/instagram/connect
@@ -73,6 +81,7 @@ export const connectInstagram = async (req, res, next) => {
 
     const state = instagramService.generateOAuthState();
     const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
+    const returnTo = sanitizeReturnPath(req.query?.returnTo);
 
     res.cookie("ig_oauth_state", state, {
       httpOnly: true,
@@ -82,6 +91,13 @@ export const connectInstagram = async (req, res, next) => {
     });
 
     res.cookie("ig_oauth_user", signOAuthUserBinding(state, userId), {
+      httpOnly: true,
+      secure: config.isProduction,
+      sameSite: "lax",
+      maxAge: 15 * 60 * 1000,
+    });
+
+    res.cookie("ig_oauth_return", returnTo, {
       httpOnly: true,
       secure: config.isProduction,
       sameSite: "lax",
@@ -103,9 +119,11 @@ export const connectInstagram = async (req, res, next) => {
   }
 };
 
-const getDashboardRedirectUrl = (_req, queryString = "") => {
+const getDashboardRedirectUrl = (req, queryString = "") => {
   const base = config.frontendUrl || "http://localhost:3000";
-  return `${base.replace(/\/+$/, "")}/app/dashboard${queryString}`;
+  const cookies = parseCookies(req?.headers?.cookie);
+  const targetPath = sanitizeReturnPath(cookies.ig_oauth_return);
+  return `${base.replace(/\/+$/, "")}${targetPath}${queryString}`;
 };
 
 /**
@@ -121,12 +139,14 @@ export const handleOAuthCallback = async (req, res) => {
         error_description ||
         error_reason ||
         "Instagram authorization was denied or cancelled.";
+      res.clearCookie("ig_oauth_return");
       return res.redirect(
         getDashboardRedirectUrl(req, `?instagram_error=${encodeURIComponent(errorMessage)}`)
       );
     }
 
     if (!code) {
+      res.clearCookie("ig_oauth_return");
       return res.redirect(
         getDashboardRedirectUrl(req, `?instagram_error=${encodeURIComponent("No authorization code received from Instagram.")}`)
       );
@@ -137,6 +157,7 @@ export const handleOAuthCallback = async (req, res) => {
 
     const isValidState = instagramService.validateOAuthState(state, cookieState);
     if (!isValidState) {
+      res.clearCookie("ig_oauth_return");
       return res.redirect(
         getDashboardRedirectUrl(
           req,
@@ -148,13 +169,53 @@ export const handleOAuthCallback = async (req, res) => {
     }
 
     const oauthUserId = verifyOAuthUserBinding(cookies.ig_oauth_user, state);
+    const returnRedirectUrl = getDashboardRedirectUrl(req, `?instagram_connected=true`);
+    const errorRedirectBase = getDashboardRedirectUrl(req, "");
 
     res.clearCookie("ig_oauth_state");
     res.clearCookie("ig_oauth_user");
+    res.clearCookie("ig_oauth_return");
 
     const tokenData = await instagramService.exchangeCodeForToken(String(code));
     const longLivedData = await instagramService.getLongLivedToken(tokenData.access_token);
     const profile = await instagramService.getInstagramProfile(longLivedData.access_token);
+
+    if (isSupabaseConfigured()) {
+      const saveResult = await saveConnectedInstagramAccount({
+        userId: oauthUserId,
+        instagramUserId: profile.user_id,
+        username: profile.username,
+        accountName: profile.name || profile.username,
+        accountType: profile.account_type || "PROFESSIONAL",
+        profilePictureUrl: profile.profile_picture_url || "",
+        accessToken: longLivedData.access_token,
+        tokenExpiresAt: new Date(
+          Date.now() + (longLivedData.expires_in || 5184000) * 1000
+        ).toISOString(),
+      });
+
+      if (!saveResult.success) {
+        return res.redirect(
+          `${errorRedirectBase}?instagram_error=${encodeURIComponent(
+            saveResult.error || "Unable to connect this Instagram account."
+          )}`
+        );
+      }
+
+      try {
+        const supabase = getSupabaseAdminClient();
+        await supabase
+          .from("profiles")
+          .upsert({ id: oauthUserId, updated_at: new Date().toISOString() }, { onConflict: "id" });
+
+        await ensureInstagramWebhookSubscription({
+          igAccountId: profile.user_id,
+          accessToken: longLivedData.access_token,
+        });
+      } catch (dbErr) {
+        console.warn("[Instagram Controller] Supabase persistence warning:", dbErr.message);
+      }
+    }
 
     const sessionId = instagramService.createConnectionSession({
       userId: oauthUserId,
@@ -167,34 +228,6 @@ export const handleOAuthCallback = async (req, res) => {
       expiresInSeconds: longLivedData.expires_in,
     });
 
-    if (isSupabaseConfigured()) {
-      try {
-        const supabase = getSupabaseAdminClient();
-        await supabase
-          .from("profiles")
-          .upsert({ id: oauthUserId, updated_at: new Date().toISOString() }, { onConflict: "id" });
-
-        await saveConnectedInstagramAccount({
-          userId: oauthUserId,
-          instagramUserId: profile.user_id,
-          username: profile.username,
-          accountName: profile.name || profile.username,
-          profilePictureUrl: profile.profile_picture_url || "",
-          accessToken: longLivedData.access_token,
-          tokenExpiresAt: new Date(
-            Date.now() + (longLivedData.expires_in || 5184000) * 1000
-          ).toISOString(),
-        });
-
-        await ensureInstagramWebhookSubscription({
-          igAccountId: profile.user_id,
-          accessToken: longLivedData.access_token,
-        });
-      } catch (dbErr) {
-        console.warn("[Instagram Controller] Supabase persistence warning:", dbErr.message);
-      }
-    }
-
     res.cookie("ig_session_id", sessionId, {
       httpOnly: true,
       secure: config.isProduction,
@@ -202,16 +235,17 @@ export const handleOAuthCallback = async (req, res) => {
       maxAge: 60 * 24 * 3600 * 1000,
     });
 
-    return res.redirect(
-      getDashboardRedirectUrl(req, `?instagram_connected=true&session_id=${sessionId}`)
-    );
+    return res.redirect(`${returnRedirectUrl}&session_id=${sessionId}`);
   } catch (error) {
     const errorMsg =
       error.message ||
       "An unexpected error occurred during Instagram connection.";
-    return res.redirect(
-      getDashboardRedirectUrl(req, `?instagram_error=${encodeURIComponent(errorMsg)}`)
+    const redirectUrl = getDashboardRedirectUrl(
+      req,
+      `?instagram_error=${encodeURIComponent(errorMsg)}`
     );
+    res.clearCookie("ig_oauth_return");
+    return res.redirect(redirectUrl);
   }
 };
 
@@ -227,9 +261,13 @@ export const getConnectedAccount = async (req, res, next) => {
     const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
 
     let accounts = [];
+    let previousAccounts = [];
 
     if (isSupabaseConfigured()) {
-      accounts = await fetchConnectedAccountsForUser(userId);
+      [accounts, previousAccounts] = await Promise.all([
+        fetchConnectedAccountsForUser(userId),
+        fetchDisconnectedAccountsForUser(userId),
+      ]);
     }
 
     if (accounts.length === 0 && !req.isAuthenticated && sessionId) {
@@ -246,6 +284,7 @@ export const getConnectedAccount = async (req, res, next) => {
         connected: false,
         account: null,
         accounts: [],
+        previousAccounts,
       });
     }
 
@@ -255,6 +294,7 @@ export const getConnectedAccount = async (req, res, next) => {
       connected: true,
       account,
       accounts,
+      previousAccounts,
     });
   } catch (error) {
     next(error);
@@ -269,7 +309,8 @@ export const getConnectedAccount = async (req, res, next) => {
 export const listInstagramMedia = async (req, res) => {
   try {
     const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
-    const accountWithToken = await getConnectedInstagramAccountWithToken(userId);
+    const requestedAccountId = req.query?.instagramAccountId ? String(req.query.instagramAccountId).trim() : null;
+    const accountWithToken = await getConnectedInstagramAccountWithToken(userId, requestedAccountId);
     if (!accountWithToken?.access_token || !accountWithToken?.instagram_user_id) {
       return res.json({ success: true, media: [] });
     }
@@ -317,23 +358,39 @@ export const disconnectAccount = async (req, res, next) => {
     const sessionId =
       req.body?.session_id || req.query.session_id || cookies.ig_session_id;
     const userId = req.userId || DEFAULT_SANDBOX_USER_ID;
+    const targetAccountId = req.body?.instagramAccountId || req.body?.instagramUserId || null;
 
-    if (sessionId) {
+    if (sessionId && !targetAccountId) {
       instagramService.removeConnectionSession(sessionId);
     }
 
+    let remainingAccounts = [];
+    let previousAccounts = [];
+
     if (isSupabaseConfigured()) {
-      const result = await disconnectInstagramAccount(userId, req.body?.instagramUserId || null);
+      const result = await disconnectInstagramAccount(userId, targetAccountId);
       if (!result.success) {
-        console.warn("[Instagram Controller] Supabase disconnect warning:", result.error);
+        return res.status(400).json({
+          success: false,
+          error: result.error || "Unable to disconnect Instagram account.",
+        });
       }
+      [remainingAccounts, previousAccounts] = await Promise.all([
+        fetchConnectedAccountsForUser(userId),
+        fetchDisconnectedAccountsForUser(userId),
+      ]);
     }
 
-    res.clearCookie("ig_session_id");
+    if (remainingAccounts.length === 0) {
+      res.clearCookie("ig_session_id");
+    }
 
     return res.status(200).json({
       success: true,
-      connected: false,
+      connected: remainingAccounts.length > 0,
+      account: remainingAccounts[0] || null,
+      accounts: remainingAccounts,
+      previousAccounts,
       message: "Instagram account disconnected successfully.",
     });
   } catch (error) {

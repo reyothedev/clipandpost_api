@@ -92,15 +92,20 @@ export async function upsertAudienceContact({
   return data;
 }
 
-export async function listAudienceContacts({ userId, funnel = 'all', tag = '', search = '' }) {
+export async function listAudienceContacts({ userId, instagramAccountId = '', funnel = 'all', tag = '', search = '' }) {
   if (!isSupabaseConfigured() || !userId) return [];
   const sb = getSupabaseClient();
+  const cleanAccountId = instagramAccountId && instagramAccountId !== 'all' ? String(instagramAccountId) : '';
 
   let query = sb
     .from(CONTACTS_TABLE)
     .select('*')
     .eq('user_id', userId)
     .order('last_interaction_at', { ascending: false });
+
+  if (cleanAccountId) {
+    query = query.eq('instagram_account_id', cleanAccountId);
+  }
 
   if (funnel && funnel !== 'all' && funnel !== 'with_email') {
     query = query.eq('follow_gate_status', funnel);
@@ -114,11 +119,15 @@ export async function listAudienceContacts({ userId, funnel = 'all', tag = '', s
   let rows = data || [];
 
   // Also backfill any follow_gate_verifications missing from audience_contacts
-  const { data: verifications } = await sb
+  let verifQuery = sb
     .from(VERIFICATIONS_TABLE)
     .select('*')
     .eq('user_id', userId)
     .order('updated_at', { ascending: false });
+  if (cleanAccountId) {
+    verifQuery = verifQuery.eq('instagram_account_id', cleanAccountId);
+  }
+  const { data: verifications } = await verifQuery;
 
   if (Array.isArray(verifications) && verifications.length > 0) {
     const knownKeys = new Set(rows.map((r) => `${r.instagram_account_id}:${r.ig_scoped_user_id}`));
@@ -345,7 +354,7 @@ export async function recordDmConversationEvent({
   }
 }
 
-export async function listDmEventsForUser(userId, igScopedUserId = null) {
+export async function listDmEventsForUser(userId, igScopedUserId = null, instagramAccountId = '') {
   if (!isSupabaseConfigured() || !userId) return [];
   let query = getSupabaseClient()
     .from(EVENTS_TABLE)
@@ -354,6 +363,9 @@ export async function listDmEventsForUser(userId, igScopedUserId = null) {
     .order('created_at', { ascending: true })
     .limit(200);
 
+  if (instagramAccountId) {
+    query = query.eq('instagram_account_id', String(instagramAccountId));
+  }
   if (igScopedUserId) {
     query = query.eq('ig_scoped_user_id', String(igScopedUserId));
   }

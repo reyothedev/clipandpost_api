@@ -1,5 +1,9 @@
 import { config } from '../config/env.js';
-import { getConnectedInstagramAccountWithToken } from '../services/supabase/db.service.js';
+import {
+  getConnectedInstagramAccounts,
+  getConnectedInstagramAccountWithToken,
+  getOwnedInstagramAccountRecord,
+} from '../services/supabase/db.service.js';
 import {
   listAudienceContacts,
   updateContactTags,
@@ -40,12 +44,31 @@ export const getContacts = async (req, res) => {
     const funnel = String(req.query.funnel || 'all');
     const tag = String(req.query.tag || '');
     const search = String(req.query.search || '');
+    const rawAccountId = String(req.query.instagramAccountId || '').trim();
 
-    const allContacts = await listAudienceContacts({ userId: req.userId });
+    let resolvedInstagramUserId = '';
+    if (rawAccountId && rawAccountId !== 'all') {
+      const owned = await getOwnedInstagramAccountRecord(req.userId, rawAccountId);
+      if (!owned) {
+        return res.status(400).json({ success: false, error: 'Selected Instagram account was not found.' });
+      }
+      resolvedInstagramUserId = owned.instagram_user_id;
+    }
+
+    const allContacts = await listAudienceContacts({
+      userId: req.userId,
+      instagramAccountId: resolvedInstagramUserId,
+    });
     const filtered =
       funnel === 'all' && !tag && !search
         ? allContacts
-        : await listAudienceContacts({ userId: req.userId, funnel, tag, search });
+        : await listAudienceContacts({
+            userId: req.userId,
+            instagramAccountId: resolvedInstagramUserId,
+            funnel,
+            tag,
+            search,
+          });
 
     const allTagsSet = new Set();
     for (const row of allContacts) {
@@ -89,7 +112,24 @@ export const exportContactsCsv = async (req, res) => {
     const funnel = String(req.query.funnel || 'all');
     const tag = String(req.query.tag || '');
     const search = String(req.query.search || '');
-    const rows = await listAudienceContacts({ userId: req.userId, funnel, tag, search });
+    const rawAccountId = String(req.query.instagramAccountId || '').trim();
+
+    let resolvedInstagramUserId = '';
+    if (rawAccountId && rawAccountId !== 'all') {
+      const owned = await getOwnedInstagramAccountRecord(req.userId, rawAccountId);
+      if (!owned) {
+        return res.status(400).json({ success: false, error: 'Selected Instagram account was not found.' });
+      }
+      resolvedInstagramUserId = owned.instagram_user_id;
+    }
+
+    const rows = await listAudienceContacts({
+      userId: req.userId,
+      instagramAccountId: resolvedInstagramUserId,
+      funnel,
+      tag,
+      search,
+    });
 
     const header = [
       'Username',
@@ -129,10 +169,25 @@ export const exportContactsCsv = async (req, res) => {
 
 export const getConversations = async (req, res) => {
   try {
-    const [account, contacts] = await Promise.all([
-      getConnectedInstagramAccountWithToken(req.userId),
-      listAudienceContacts({ userId: req.userId }),
+    const requestedAccountId = String(req.query.instagramAccountId || '').trim() || null;
+    const [account, connectedAccounts] = await Promise.all([
+      getConnectedInstagramAccountWithToken(req.userId, requestedAccountId),
+      getConnectedInstagramAccounts(req.userId),
     ]);
+
+    if (requestedAccountId && !account) {
+      return res.status(400).json({
+        success: false,
+        error: 'Selected Instagram account is not connected to your ClipAndPost account.',
+      });
+    }
+
+    const contacts = account?.instagram_user_id
+      ? await listAudienceContacts({
+          userId: req.userId,
+          instagramAccountId: account.instagram_user_id,
+        })
+      : [];
 
     const contactByIgsid = new Map(contacts.map((c) => [String(c.ig_scoped_user_id), mapContactRow(c)]));
     const threads = [];
@@ -209,10 +264,13 @@ export const getConversations = async (req, res) => {
       success: true,
       account: account
         ? {
+            id: account.id,
             instagramUserId: account.instagram_user_id,
             username: account.username,
+            profilePictureUrl: account.profile_picture_url || '',
           }
         : null,
+      accounts: connectedAccounts,
       threads,
       metaWarning,
     });
@@ -225,11 +283,22 @@ export const getConversationMessages = async (req, res) => {
   try {
     const conversationId = String(req.params.conversationId || '');
     const igScopedUserId = String(req.query.igScopedUserId || '');
+    const requestedAccountId = String(req.query.instagramAccountId || '').trim() || null;
 
-    const [account, contacts, events] = await Promise.all([
-      getConnectedInstagramAccountWithToken(req.userId),
-      listAudienceContacts({ userId: req.userId }),
-      igScopedUserId ? listDmEventsForUser(req.userId, igScopedUserId) : Promise.resolve([]),
+    const account = await getConnectedInstagramAccountWithToken(req.userId, requestedAccountId);
+    if (requestedAccountId && !account) {
+      return res.status(400).json({
+        success: false,
+        error: 'Selected Instagram account is not connected to your ClipAndPost account.',
+      });
+    }
+
+    const igAccountFilter = account?.instagram_user_id || '';
+    const [contacts, events] = await Promise.all([
+      listAudienceContacts({ userId: req.userId, instagramAccountId: igAccountFilter }),
+      igScopedUserId
+        ? listDmEventsForUser(req.userId, igScopedUserId, igAccountFilter)
+        : Promise.resolve([]),
     ]);
 
     const contact = contacts.find((c) => String(c.ig_scoped_user_id) === igScopedUserId);
@@ -301,6 +370,7 @@ export const sendConversationReply = async (req, res) => {
     const igScopedUserId = String(req.body?.igScopedUserId || '').trim();
     const messageText = String(req.body?.messageText || '').trim();
     const igUsername = String(req.body?.igUsername || '').trim() || null;
+    const requestedAccountId = String(req.body?.instagramAccountId || '').trim() || null;
 
     if (!igScopedUserId || !messageText) {
       return res.status(400).json({
@@ -309,11 +379,11 @@ export const sendConversationReply = async (req, res) => {
       });
     }
 
-    const account = await getConnectedInstagramAccountWithToken(req.userId);
+    const account = await getConnectedInstagramAccountWithToken(req.userId, requestedAccountId);
     if (!account?.instagram_user_id || !account?.access_token) {
       return res.status(400).json({
         success: false,
-        error: 'Connected Instagram account with Messaging token is required.',
+        error: 'Connected Instagram account with Messaging permissions is required.',
       });
     }
 

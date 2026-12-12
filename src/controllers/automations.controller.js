@@ -14,6 +14,7 @@ import {
   syncAutomationCouponCodes,
   getCouponPoolSummary,
 } from '../services/supabase/crmDb.service.js';
+import { getOwnedInstagramAccountRecord } from '../services/supabase/db.service.js';
 
 const VALID_TRIGGERS = new Set(['keyword_dm', 'comment_post', 'story_reply']);
 const VALID_STATUSES = new Set(['draft', 'active', 'paused']);
@@ -80,9 +81,25 @@ const mapAutomationRow = (row) => {
   };
 };
 
+const deriveAutomationName = ({ triggerType, triggerConfig }) => {
+  const keywords = Array.isArray(triggerConfig?.keywords)
+    ? triggerConfig.keywords.map((k) => String(k || '').trim()).filter(Boolean)
+    : [];
+  const kwSuffix = keywords.length > 0 ? `: ${keywords.slice(0, 2).join(', ')}` : '';
+  if (triggerType === 'comment_post') {
+    if (kwSuffix) return `Comment${kwSuffix}`;
+    return triggerConfig?.postScope === 'specific'
+      ? 'Comment on Specific Post'
+      : 'Comment on a Post';
+  }
+  if (triggerType === 'story_reply') {
+    return kwSuffix ? `Story Reply${kwSuffix}` : 'Story Reply';
+  }
+  return kwSuffix ? `Keyword DM${kwSuffix}` : 'Keyword in DM';
+};
+
 const validatePayload = (body) => {
   const {
-    name,
     triggerType,
     triggerConfig,
     followGate,
@@ -91,10 +108,6 @@ const validatePayload = (body) => {
     buttonUrl,
     status,
   } = body || {};
-
-  if (!name || typeof name !== 'string' || !name.trim()) {
-    return 'Automation name is required.';
-  }
 
   if (!VALID_TRIGGERS.has(triggerType)) {
     return 'Select a valid trigger type (keyword_dm, comment_post, or story_reply).';
@@ -168,7 +181,10 @@ const validatePayload = (body) => {
 
 export const getFollowGateCapability = async (req, res) => {
   try {
-    const capability = await checkFollowGateCapability(req.userId);
+    const instagramAccountId = req.query?.instagramAccountId
+      ? String(req.query.instagramAccountId).trim()
+      : null;
+    const capability = await checkFollowGateCapability(req.userId, instagramAccountId);
     return res.json({ success: true, capability });
   } catch (err) {
     return res.status(500).json({ success: false, error: err.message });
@@ -207,7 +223,6 @@ export const createAutomation = async (req, res) => {
     const {
       name,
       instagramAccountId = '',
-      instagramUsername = '',
       triggerType,
       triggerConfig = {},
       followGate,
@@ -217,9 +232,25 @@ export const createAutomation = async (req, res) => {
       status = 'draft',
     } = req.body;
 
+    const ownedAccount = await getOwnedInstagramAccountRecord(
+      req.userId,
+      instagramAccountId || null
+    );
+    if (instagramAccountId && !ownedAccount) {
+      return res.status(400).json({
+        success: false,
+        error: 'Selected Instagram account is not connected to your ClipAndPost account.',
+      });
+    }
+    const verifiedAccountId = ownedAccount?.instagram_user_id || '';
+    const verifiedUsername = ownedAccount?.username || '';
+
     const normalizedGate = normalizeFollowGate(followGate ?? triggerConfig?.followGate);
+    const trimmedName = typeof name === 'string' && name.trim()
+      ? name.trim()
+      : deriveAutomationName({ triggerType, triggerConfig });
     if (normalizedGate.enabled && status === 'active') {
-      const capability = await checkFollowGateCapability(req.userId);
+      const capability = await checkFollowGateCapability(req.userId, verifiedAccountId || null);
       if (!capability.supported) {
         return res.status(422).json({ success: false, error: capability.limitation });
       }
@@ -232,9 +263,9 @@ export const createAutomation = async (req, res) => {
     const record = {
       id: `auto_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
       user_id: req.userId,
-      instagram_account_id: String(instagramAccountId || ''),
-      instagram_username: String(instagramUsername || ''),
-      name: name.trim(),
+      instagram_account_id: verifiedAccountId,
+      instagram_username: verifiedUsername,
+      name: trimmedName,
       trigger_type: triggerType,
       trigger_config: baseConfig,
       reply_message: String(replyMessage || '').trim(),
@@ -299,15 +330,37 @@ export const updateAutomation = async (req, res) => {
       return res.status(400).json({ success: false, error: validationErr });
     }
 
+    let targetAccountId = existing.instagram_account_id || '';
+    let targetUsername = existing.instagram_username || '';
+    if (req.body?.instagramAccountId !== undefined) {
+      const requestedId = String(req.body.instagramAccountId || '').trim();
+      if (!requestedId) {
+        targetAccountId = '';
+        targetUsername = '';
+      } else {
+        const ownedAccount = await getOwnedInstagramAccountRecord(req.userId, requestedId);
+        if (!ownedAccount) {
+          return res.status(400).json({
+            success: false,
+            error: 'Selected Instagram account is not connected to your ClipAndPost account.',
+          });
+        }
+        targetAccountId = ownedAccount.instagram_user_id;
+        targetUsername = ownedAccount.username;
+      }
+    }
+
     if (normalizedGate.enabled && merged.status === 'active') {
-      const capability = await checkFollowGateCapability(req.userId);
+      const capability = await checkFollowGateCapability(req.userId, targetAccountId || null);
       if (!capability.supported) {
         return res.status(422).json({ success: false, error: capability.limitation });
       }
     }
 
     const updates = {
-      name: merged.name.trim(),
+      name:
+        (typeof merged.name === 'string' && merged.name.trim()) ||
+        deriveAutomationName({ triggerType: merged.triggerType, triggerConfig: mergedConfig }),
       trigger_type: merged.triggerType,
       trigger_config: mergedConfig,
       reply_message: String(merged.replyMessage || '').trim(),
@@ -318,10 +371,8 @@ export const updateAutomation = async (req, res) => {
     };
 
     if (req.body?.instagramAccountId !== undefined) {
-      updates.instagram_account_id = String(req.body.instagramAccountId || '');
-    }
-    if (req.body?.instagramUsername !== undefined) {
-      updates.instagram_username = String(req.body.instagramUsername || '');
+      updates.instagram_account_id = targetAccountId;
+      updates.instagram_username = targetUsername;
     }
 
     const updated = await updateAutomationRecord(req.params.id, req.userId, updates);

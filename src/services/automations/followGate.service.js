@@ -54,11 +54,11 @@ async function fetchGrantedPermissionsFromMeta(accessToken) {
  * Verifies whether Follow to Continue (follower-status check via `is_user_follow_business`)
  * is supported for the authenticated user's connected Instagram account and granted scopes.
  */
-export async function checkFollowGateCapability(userId) {
+export async function checkFollowGateCapability(userId, instagramAccountId = null) {
   const configuredScopes = parseConfiguredScopes();
   const hasMessagingScopeConfigured = configuredScopes.some((s) => MESSAGING_SCOPES.includes(s));
 
-  const account = await getConnectedInstagramAccountWithToken(userId);
+  const account = await getConnectedInstagramAccountWithToken(userId, instagramAccountId);
   if (!account) {
     return {
       supported: false,
@@ -325,7 +325,7 @@ export async function ensureInstagramWebhookSubscription({
     let token = accessToken;
 
     if ((!targetAccountId || !token) && userId) {
-      const account = await getConnectedInstagramAccountWithToken(userId);
+      const account = await getConnectedInstagramAccountWithToken(userId, targetAccountId || null);
       targetAccountId = targetAccountId || account?.instagram_user_id;
       token = token || account?.access_token;
     }
@@ -478,7 +478,9 @@ export async function evaluateFollowGateFlow({ automation, igsid, userId }) {
     };
   }
 
-  const capability = await checkFollowGateCapability(userId);
+  const targetAccountId =
+    automation?.instagramAccountId || automation?.instagram_account_id || null;
+  const capability = await checkFollowGateCapability(userId, targetAccountId);
   if (!capability.supported) {
     return {
       action: 'blocked',
@@ -487,7 +489,7 @@ export async function evaluateFollowGateFlow({ automation, igsid, userId }) {
     };
   }
 
-  const account = await getConnectedInstagramAccountWithToken(userId);
+  const account = await getConnectedInstagramAccountWithToken(userId, targetAccountId);
   const check = await verifyFollowerStatus({
     igsid,
     accessToken: account?.access_token,
