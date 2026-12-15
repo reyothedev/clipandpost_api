@@ -1,7 +1,35 @@
+import crypto from 'crypto';
 import { getSupabaseAdminClient as getSupabaseClient, isSupabaseConfigured } from '../config/supabase.js';
 import { config } from '../config/env.js';
 
 export const DEFAULT_SANDBOX_USER_ID = '00000000-0000-0000-0000-000000000001';
+
+const TOKEN_CACHE_TTL_MS = 30 * 1000;
+const MAX_TOKEN_CACHE_SIZE = 500;
+const verifiedTokenCache = new Map();
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+function getCachedVerifiedUser(tokenHash) {
+  const entry = verifiedTokenCache.get(tokenHash);
+  if (!entry) return null;
+  if (Date.now() >= entry.expiresAtMs) {
+    verifiedTokenCache.delete(tokenHash);
+    return null;
+  }
+  return entry.user;
+}
+
+function setCachedVerifiedUser(tokenHash, user, expiresAtMs) {
+  if (expiresAtMs <= Date.now()) return;
+  if (verifiedTokenCache.size >= MAX_TOKEN_CACHE_SIZE) {
+    const oldestKey = verifiedTokenCache.keys().next().value;
+    if (oldestKey) verifiedTokenCache.delete(oldestKey);
+  }
+  verifiedTokenCache.set(tokenHash, { user, expiresAtMs });
+}
 
 /**
  * Extracts and verifies the authenticated user from Authorization: Bearer <token>.
@@ -26,18 +54,47 @@ export const resolveAuthenticatedUser = async (req, res, next) => {
       return next();
     }
 
-    const client = getSupabaseClient();
-    const { data, error } = await client.auth.getUser(token);
+    const tokenHash = hashToken(token);
+    const cachedUser = getCachedVerifiedUser(tokenHash);
+    if (cachedUser) {
+      req.userId = cachedUser.id;
+      req.user = cachedUser;
+      req.isAuthenticated = true;
+      return next();
+    }
 
-    if (error || !data?.user) {
+    const client = getSupabaseClient();
+    let verifiedUser = null;
+    let expiresAtMs = Date.now() + TOKEN_CACHE_TTL_MS;
+
+    if (typeof client.auth.getClaims === 'function') {
+      const { data, error } = await client.auth.getClaims(token);
+      if (!error && data?.claims?.sub) {
+        verifiedUser = {
+          id: data.claims.sub,
+          email: data.claims.email || '',
+        };
+        if (data.claims.exp) {
+          expiresAtMs = Math.min(expiresAtMs, Number(data.claims.exp) * 1000 - 5000);
+        }
+      }
+    } else {
+      const { data, error } = await client.auth.getUser(token);
+      if (!error && data?.user) {
+        verifiedUser = data.user;
+      }
+    }
+
+    if (!verifiedUser) {
       req.userId = DEFAULT_SANDBOX_USER_ID;
       req.user = null;
       req.isAuthenticated = false;
       return next();
     }
 
-    req.userId = data.user.id;
-    req.user = data.user;
+    setCachedVerifiedUser(tokenHash, verifiedUser, expiresAtMs);
+    req.userId = verifiedUser.id;
+    req.user = verifiedUser;
     req.isAuthenticated = true;
     return next();
   } catch (err) {
