@@ -7,6 +7,7 @@ import publishingRoutes from './publishing.routes.js';
 import projectsRoutes from './projects.routes.js';
 import automationsRoutes from './automations.routes.js';
 import engagementRoutes from './engagement.routes.js';
+import linkInBioRoutes from './linkInBio.routes.js';
 import webhookRoutes from './webhook.routes.js';
 import { handleOAuthCallback } from '../controllers/instagram.controller.js';
 
@@ -23,6 +24,9 @@ router.use('/automations', automationsRoutes);
 
 // Engagement Mini-CRM (Contacts & Conversations) module
 router.use('/engagement', engagementRoutes);
+
+// Link in Bio workspace & public page module
+router.use('/link-in-bio', linkInBioRoutes);
 
 // Instagram account connection & OAuth module
 router.use('/instagram', instagramRoutes);

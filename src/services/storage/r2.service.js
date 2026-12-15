@@ -112,6 +112,17 @@ export const buildThumbnailStorageKey = (userId, projectId, ext = "jpg") => {
   return `clipandpost/${sanitize(userId) || "anonymous_user"}/${sanitize(projectId) || "default_project"}/thumbnails/cover_${Date.now()}.${cleanExt}`;
 };
 
+export const buildLinkBioAssetKey = (userId, pageId, assetType = "avatar", ext = "jpg") => {
+  const sanitize = (val) => String(val || "").replace(/[^a-zA-Z0-9_-]/g, "_");
+  const cleanType = sanitize(assetType) || "asset";
+  const cleanExt =
+    String(ext || "jpg")
+      .replace(/[^a-zA-Z0-9]/g, "")
+      .toLowerCase() || "jpg";
+  const rand = Math.random().toString(36).slice(2, 8);
+  return `clipandpost/${sanitize(userId) || "anonymous_user"}/link_in_bio/${sanitize(pageId) || "draft"}/${cleanType}_${Date.now()}_${rand}.${cleanExt}`;
+};
+
 export const generatePresignedPutUrl = async ({
   userId,
   projectId,
