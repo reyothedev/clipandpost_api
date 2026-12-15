@@ -1,8 +1,13 @@
 import crypto from 'crypto';
+import { config } from '../../config/env.js';
 import { getSupabaseAdminClient as getSupabaseClient, isSupabaseConfigured } from '../../config/supabase.js';
 
 const PAGES_TABLE = 'link_in_bio_pages';
 const LINKS_TABLE = 'link_in_bio_links';
+const EVENTS_TABLE = 'link_in_bio_events';
+
+const VISIT_DEDUPE_WINDOW_MS = 30 * 1000;
+const CLICK_DEDUPE_WINDOW_MS = 15 * 1000;
 
 const RESERVED_SLUGS = new Set([
   'api',
@@ -13,13 +18,22 @@ const RESERVED_SLUGS = new Set([
   'conversations',
   'create',
   'dashboard',
+  'go',
   'link-in-bio',
   'login',
   'projects',
   'published',
+  'r',
+  'redirect',
   'schedule',
   'settings',
   'automations',
+]);
+
+const CLIPANDPOST_PROMO_HOSTS = new Set([
+  'clipandpost.online',
+  'www.clipandpost.online',
+  'app.clipandpost.online',
 ]);
 
 const isMissingTableError = (err) => {
@@ -29,10 +43,79 @@ const isMissingTableError = (err) => {
 
 const formatDbError = (err, fallback) => {
   if (isMissingTableError(err)) {
-    return "Link in Bio tables are not initialized yet. Apply supabase/migrations/20261212000012_link_in_bio.sql in Supabase.";
+    return 'Link in Bio tables are not initialized yet. Apply supabase/migrations/20261212000012_link_in_bio.sql and 20261215000013_link_in_bio_redirect_analytics.sql in Supabase.';
   }
   return err?.message || fallback;
 };
+
+export function generatePublicToken() {
+  return crypto.randomBytes(16).toString('base64url');
+}
+
+export function isValidPublicToken(token) {
+  return /^[A-Za-z0-9_-]{8,64}$/.test(String(token || '').trim());
+}
+
+export function isValidHttpUrl(raw) {
+  try {
+    const u = new URL(String(raw || '').trim());
+    return (u.protocol === 'http:' || u.protocol === 'https:') && Boolean(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function getConfiguredFrontendHost() {
+  try {
+    return new URL(config.frontendUrl || 'http://localhost:3000').host.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
+export function isRedirectLoopUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (/^\/go(\/|$|\?)/i.test(trimmed)) return true;
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.host.toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    const frontendHost = getConfiguredFrontendHost();
+    const isOwnHost =
+      CLIPANDPOST_PROMO_HOSTS.has(hostname) || (frontendHost && host === frontendHost);
+    return isOwnHost && /^\/go(\/|$)/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+export function isInternalOrClipAndPostUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.host.toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    if (CLIPANDPOST_PROMO_HOSTS.has(hostname)) return true;
+
+    const frontendHost = getConfiguredFrontendHost();
+    if (frontendHost && host === frontendHost) {
+      return (
+        parsed.pathname === '/' ||
+        /^\/(bio|go|link-in-bio|login|dashboard|projects|schedule|published|automations|conversations|contacts|settings)(\/|$)/i.test(
+          parsed.pathname
+        )
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
 
 export function normalizeSlug(raw) {
   return String(raw || '')
@@ -100,6 +183,99 @@ export async function generateUniqueSlug(seed, excludePageId = null) {
   return `${validBase.slice(0, 30)}-${crypto.randomBytes(3).toString('hex')}`;
 }
 
+function ensureSocialLinksWithTokens(rawSocialLinks = []) {
+  if (!Array.isArray(rawSocialLinks)) return { items: [], changed: false };
+  let changed = false;
+  const items = rawSocialLinks.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    if (item.platform === 'email' || String(item.url || '').trim().toLowerCase().startsWith('mailto:')) {
+      return item;
+    }
+    if (isValidPublicToken(item.publicToken)) {
+      return item;
+    }
+    changed = true;
+    return { ...item, publicToken: generatePublicToken() };
+  });
+  return { items, changed };
+}
+
+async function attachAnalyticsToPages(client, pages) {
+  if (!pages || pages.length === 0) return pages;
+  const pageIds = pages.map((p) => p.id);
+
+  const { data: events, error } = await client
+    .from(EVENTS_TABLE)
+    .select('page_id, link_id, public_token, link_kind, event_type')
+    .in('page_id', pageIds);
+
+  if (error) {
+    if (isMissingTableError(error)) {
+      return pages.map((page) => ({
+        ...page,
+        analytics: { promotionalVisits: 0, continueClicks: 0, hasEvents: false, socialCounts: {} },
+        links: (page.links || []).map((link) => ({
+          ...link,
+          redirect_visits: 0,
+          continue_clicks: 0,
+        })),
+      }));
+    }
+    throw new Error(formatDbError(error, 'Failed to load Link in Bio analytics events.'));
+  }
+
+  const pageMap = new Map();
+  const linkMap = new Map();
+  const socialMap = new Map();
+
+  for (const ev of events || []) {
+    const pStats = pageMap.get(ev.page_id) || { promotionalVisits: 0, continueClicks: 0 };
+    if (ev.event_type === 'redirect_visit') pStats.promotionalVisits += 1;
+    if (ev.event_type === 'destination_click') pStats.continueClicks += 1;
+    pageMap.set(ev.page_id, pStats);
+
+    if (ev.link_kind === 'link' && ev.link_id) {
+      const lStats = linkMap.get(ev.link_id) || { redirectVisits: 0, continueClicks: 0 };
+      if (ev.event_type === 'redirect_visit') lStats.redirectVisits += 1;
+      if (ev.event_type === 'destination_click') lStats.continueClicks += 1;
+      linkMap.set(ev.link_id, lStats);
+    } else if (ev.link_kind === 'social' && ev.public_token) {
+      const sStats = socialMap.get(ev.public_token) || { redirectVisits: 0, continueClicks: 0 };
+      if (ev.event_type === 'redirect_visit') sStats.redirectVisits += 1;
+      if (ev.event_type === 'destination_click') sStats.continueClicks += 1;
+      socialMap.set(ev.public_token, sStats);
+    }
+  }
+
+  return pages.map((page) => {
+    const pStats = pageMap.get(page.id) || { promotionalVisits: 0, continueClicks: 0 };
+    const socialCounts = {};
+    for (const soc of Array.isArray(page.social_links) ? page.social_links : []) {
+      if (soc?.publicToken && socialMap.has(soc.publicToken)) {
+        socialCounts[soc.publicToken] = socialMap.get(soc.publicToken);
+      }
+    }
+
+    return {
+      ...page,
+      analytics: {
+        promotionalVisits: pStats.promotionalVisits,
+        continueClicks: pStats.continueClicks,
+        hasEvents: pStats.promotionalVisits > 0 || pStats.continueClicks > 0,
+        socialCounts,
+      },
+      links: (page.links || []).map((link) => {
+        const lStats = linkMap.get(link.id) || { redirectVisits: 0, continueClicks: 0 };
+        return {
+          ...link,
+          redirect_visits: lStats.redirectVisits,
+          continue_clicks: lStats.continueClicks,
+        };
+      }),
+    };
+  });
+}
+
 export async function listUserPages(userId) {
   if (!isSupabaseConfigured()) throw new Error('Supabase credentials are not configured.');
   const client = getSupabaseClient();
@@ -129,10 +305,12 @@ export async function listUserPages(userId) {
     linksByPage.get(row.page_id).push(row);
   }
 
-  return pages.map((page) => ({
+  const combined = pages.map((page) => ({
     ...page,
     links: linksByPage.get(page.id) || [],
   }));
+
+  return attachAnalyticsToPages(client, combined);
 }
 
 export async function getOwnedPageById(pageId, userId) {
@@ -158,13 +336,14 @@ export async function getOwnedPageById(pageId, userId) {
 
   if (linksErr) throw new Error(formatDbError(linksErr, 'Failed to fetch Link in Bio links.'));
 
-  return { ...page, links: links || [] };
+  const [withAnalytics] = await attachAnalyticsToPages(client, [{ ...page, links: links || [] }]);
+  return withAnalytics;
 }
 
 async function syncPageLinks(client, { pageId, userId, incomingLinks = [] }) {
   const { data: existingRows } = await client
     .from(LINKS_TABLE)
-    .select('id, click_count, created_at')
+    .select('id, click_count, created_at, public_token')
     .eq('page_id', pageId)
     .eq('user_id', userId);
 
@@ -177,12 +356,18 @@ async function syncPageLinks(client, { pageId, userId, incomingLinks = [] }) {
         ? item.id.trim()
         : `lbl_${Date.now()}_${index}_${crypto.randomBytes(3).toString('hex')}`;
     const prev = existingMap.get(cleanId);
+    const existingToken = prev?.public_token || item.publicToken;
+    const publicToken = isValidPublicToken(existingToken) ? existingToken : generatePublicToken();
+    const cleanDescription = item.description ? String(item.description).trim().slice(0, 240) : null;
+
     return {
       id: cleanId,
       page_id: pageId,
       user_id: userId,
       title: String(item.title || '').trim(),
+      description: cleanDescription || null,
       url: String(item.url || '').trim(),
+      public_token: publicToken,
       icon_name: item.iconName ? String(item.iconName).trim() : null,
       thumbnail_key: item.thumbnailKey ? String(item.thumbnailKey).trim() : null,
       thumbnail_url: item.thumbnailUrl ? String(item.thumbnailUrl).trim() : null,
@@ -194,17 +379,29 @@ async function syncPageLinks(client, { pageId, userId, incomingLinks = [] }) {
     };
   });
 
-  await client.from(LINKS_TABLE).delete().eq('page_id', pageId).eq('user_id', userId);
+  const incomingIds = new Set(records.map((r) => r.id));
+  const idsToDelete = (existingRows || []).map((r) => r.id).filter((id) => !incomingIds.has(id));
+
+  if (idsToDelete.length > 0) {
+    const { error: deleteErr } = await client
+      .from(LINKS_TABLE)
+      .delete()
+      .eq('page_id', pageId)
+      .eq('user_id', userId)
+      .in('id', idsToDelete);
+
+    if (deleteErr) throw new Error(formatDbError(deleteErr, 'Failed to remove deleted links.'));
+  }
 
   if (records.length > 0) {
-    const { data: inserted, error } = await client
+    const { data: upserted, error } = await client
       .from(LINKS_TABLE)
-      .insert(records)
+      .upsert(records, { onConflict: 'id' })
       .select()
       .order('sort_order', { ascending: true });
 
     if (error) throw new Error(formatDbError(error, 'Failed to save links.'));
-    return inserted || [];
+    return upserted || [];
   }
 
   return [];
@@ -224,6 +421,10 @@ export async function createPageRecord(userId, payload) {
     throw new Error(slugResult.reason || 'That page URL slug is unavailable.');
   }
 
+  const { items: socialLinksWithTokens } = ensureSocialLinksWithTokens(
+    Array.isArray(payload.socialLinks) ? payload.socialLinks : []
+  );
+
   const pageInsert = {
     id,
     user_id: userId,
@@ -236,7 +437,7 @@ export async function createPageRecord(userId, payload) {
     profile_image_key: payload.profileImageKey || null,
     profile_image_url: payload.profileImageUrl || null,
     theme: payload.theme || {},
-    social_links: Array.isArray(payload.socialLinks) ? payload.socialLinks : [],
+    social_links: socialLinksWithTokens,
     status: payload.status === 'published' ? 'published' : 'draft',
     view_count: 0,
     published_at: payload.status === 'published' ? now : null,
@@ -258,7 +459,8 @@ export async function createPageRecord(userId, payload) {
     incomingLinks: payload.links || [],
   });
 
-  return { ...created, links };
+  const [withAnalytics] = await attachAnalyticsToPages(client, [{ ...created, links }]);
+  return withAnalytics;
 }
 
 export async function updatePageRecord(pageId, userId, payload) {
@@ -290,7 +492,18 @@ export async function updatePageRecord(pageId, userId, payload) {
   if (payload.profileImageUrl !== undefined) updates.profile_image_url = payload.profileImageUrl || null;
   if (payload.theme !== undefined) updates.theme = payload.theme || {};
   if (payload.socialLinks !== undefined) {
-    updates.social_links = Array.isArray(payload.socialLinks) ? payload.socialLinks : [];
+    const prevSocialTokens = new Map(
+      (Array.isArray(existing.social_links) ? existing.social_links : [])
+        .filter((s) => s?.id && isValidPublicToken(s.publicToken))
+        .map((s) => [s.id, s.publicToken])
+    );
+    const hydratedIncoming = (Array.isArray(payload.socialLinks) ? payload.socialLinks : []).map((s) => {
+      if (s?.id && !isValidPublicToken(s.publicToken) && prevSocialTokens.has(s.id)) {
+        return { ...s, publicToken: prevSocialTokens.get(s.id) };
+      }
+      return s;
+    });
+    updates.social_links = ensureSocialLinksWithTokens(hydratedIncoming).items;
   }
   if (payload.status !== undefined) {
     updates.status = payload.status;
@@ -314,7 +527,8 @@ export async function updatePageRecord(pageId, userId, payload) {
       ? await syncPageLinks(client, { pageId, userId, incomingLinks: payload.links })
       : existing.links;
 
-  return { ...updated, links };
+  const [withAnalytics] = await attachAnalyticsToPages(client, [{ ...updated, links }]);
+  return withAnalytics;
 }
 
 export async function deletePageRecord(pageId, userId) {
@@ -345,6 +559,15 @@ export async function getPublicPageBySlug(rawSlug) {
   if (!page) return { found: false, reason: 'NOT_FOUND', page: null };
   if (page.status !== 'published') return { found: false, reason: 'UNPUBLISHED', page: null };
 
+  const { items: socialWithTokens, changed: socialChanged } = ensureSocialLinksWithTokens(page.social_links);
+  if (socialChanged) {
+    await client
+      .from(PAGES_TABLE)
+      .update({ social_links: socialWithTokens })
+      .eq('id', page.id);
+    page.social_links = socialWithTokens;
+  }
+
   const { data: links, error: linksErr } = await client
     .from(LINKS_TABLE)
     .select('*')
@@ -354,7 +577,19 @@ export async function getPublicPageBySlug(rawSlug) {
 
   if (linksErr) throw new Error(formatDbError(linksErr, 'Failed to load page links.'));
 
-  return { found: true, reason: null, page: { ...page, links: links || [] } };
+  const hydratedLinks = await Promise.all(
+    (links || []).map(async (link) => {
+      if (isValidPublicToken(link.public_token)) return link;
+      const nextToken = generatePublicToken();
+      await client
+        .from(LINKS_TABLE)
+        .update({ public_token: nextToken })
+        .eq('id', link.id);
+      return { ...link, public_token: nextToken };
+    })
+  );
+
+  return { found: true, reason: null, page: { ...page, links: hydratedLinks } };
 }
 
 export async function recordPublicPageView(rawSlug) {
@@ -386,4 +621,221 @@ export async function recordPublicLinkClick(rawSlug, linkId) {
     .eq('page_id', res.page.id);
 
   return { linkId: target.id, url: target.url, clickCount: nextClicks };
+}
+
+export async function resolvePublicRedirectByToken(rawToken) {
+  if (!isSupabaseConfigured()) throw new Error('Supabase credentials are not configured.');
+  const token = String(rawToken || '').trim();
+  if (!isValidPublicToken(token)) {
+    return { found: false, reason: 'NOT_FOUND' };
+  }
+
+  const client = getSupabaseClient();
+
+  const { data: link, error: linkErr } = await client
+    .from(LINKS_TABLE)
+    .select('*')
+    .eq('public_token', token)
+    .maybeSingle();
+
+  if (linkErr) throw new Error(formatDbError(linkErr, 'Failed to resolve redirect link.'));
+
+  if (link) {
+    const { data: page, error: pageErr } = await client
+      .from(PAGES_TABLE)
+      .select('*')
+      .eq('id', link.page_id)
+      .maybeSingle();
+
+    if (pageErr) throw new Error(formatDbError(pageErr, 'Failed to resolve creator page.'));
+    if (!page) return { found: false, reason: 'NOT_FOUND' };
+    if (page.status !== 'published') return { found: false, reason: 'UNPUBLISHED' };
+    if (link.enabled === false) return { found: false, reason: 'DISABLED' };
+
+    const destinationUrl = String(link.url || '').trim();
+    if (!isValidHttpUrl(destinationUrl) || isRedirectLoopUrl(destinationUrl)) {
+      return { found: false, reason: 'INVALID_URL' };
+    }
+
+    return {
+      found: true,
+      kind: 'link',
+      publicToken: link.public_token,
+      page,
+      link,
+      destinationUrl,
+    };
+  }
+
+  const { data: socialPages, error: socialErr } = await client
+    .from(PAGES_TABLE)
+    .select('*')
+    .eq('status', 'published')
+    .contains('social_links', JSON.stringify([{ publicToken: token }]))
+    .limit(1);
+
+  if (socialErr) throw new Error(formatDbError(socialErr, 'Failed to resolve social redirect link.'));
+
+  const socialPage = Array.isArray(socialPages) ? socialPages[0] : null;
+  if (!socialPage) return { found: false, reason: 'NOT_FOUND' };
+
+  const socialItem = (Array.isArray(socialPage.social_links) ? socialPage.social_links : []).find(
+    (s) => s?.publicToken === token
+  );
+
+  if (!socialItem || socialItem.platform === 'email') {
+    return { found: false, reason: 'NOT_FOUND' };
+  }
+
+  const destinationUrl = String(socialItem.url || '').trim();
+  if (!isValidHttpUrl(destinationUrl) || isRedirectLoopUrl(destinationUrl)) {
+    return { found: false, reason: 'INVALID_URL' };
+  }
+
+  return {
+    found: true,
+    kind: 'social',
+    publicToken: token,
+    page: socialPage,
+    socialItem,
+    destinationUrl,
+  };
+}
+
+export async function recordRedirectEvent({
+  token,
+  eventType,
+  visitorHash,
+  visitSessionId = null,
+}) {
+  if (eventType !== 'redirect_visit' && eventType !== 'destination_click') {
+    throw new Error('Invalid redirect event type.');
+  }
+
+  const resolved = await resolvePublicRedirectByToken(token);
+  if (!resolved.found) {
+    return { ok: false, reason: resolved.reason || 'NOT_FOUND' };
+  }
+
+  const client = getSupabaseClient();
+  const cleanSessionId =
+    typeof visitSessionId === 'string' && visitSessionId.trim()
+      ? visitSessionId.trim().slice(0, 100)
+      : null;
+
+  if (cleanSessionId) {
+    const { data: existingBySession, error: sessionLookupErr } = await client
+      .from(EVENTS_TABLE)
+      .select('id')
+      .eq('public_token', resolved.publicToken)
+      .eq('event_type', eventType)
+      .eq('visit_session_id', cleanSessionId)
+      .limit(1);
+
+    if (sessionLookupErr) {
+      if (isMissingTableError(sessionLookupErr)) {
+        return {
+          ok: true,
+          recorded: false,
+          duplicate: false,
+          destinationUrl: resolved.destinationUrl,
+        };
+      }
+      throw new Error(formatDbError(sessionLookupErr, 'Failed to verify redirect event deduplication.'));
+    }
+
+    if (existingBySession && existingBySession.length > 0) {
+      return {
+        ok: true,
+        recorded: false,
+        duplicate: true,
+        destinationUrl: resolved.destinationUrl,
+      };
+    }
+  }
+
+  const dedupeMs = eventType === 'redirect_visit' ? VISIT_DEDUPE_WINDOW_MS : CLICK_DEDUPE_WINDOW_MS;
+  const windowStartIso = new Date(Date.now() - dedupeMs).toISOString();
+
+  const { data: recentByVisitor, error: visitorLookupErr } = await client
+    .from(EVENTS_TABLE)
+    .select('id')
+    .eq('public_token', resolved.publicToken)
+    .eq('event_type', eventType)
+    .eq('visitor_hash', visitorHash)
+    .gte('created_at', windowStartIso)
+    .limit(1);
+
+  if (visitorLookupErr) {
+    if (isMissingTableError(visitorLookupErr)) {
+      return {
+        ok: true,
+        recorded: false,
+        duplicate: false,
+        destinationUrl: resolved.destinationUrl,
+      };
+    }
+    throw new Error(formatDbError(visitorLookupErr, 'Failed to check recent redirect event.'));
+  }
+
+  if (recentByVisitor && recentByVisitor.length > 0) {
+    return {
+      ok: true,
+      recorded: false,
+      duplicate: true,
+      destinationUrl: resolved.destinationUrl,
+    };
+  }
+
+  const eventRow = {
+    id: `lbe_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+    page_id: resolved.page.id,
+    link_id: resolved.kind === 'link' ? resolved.link.id : null,
+    user_id: resolved.page.user_id,
+    public_token: resolved.publicToken,
+    link_kind: resolved.kind,
+    event_type: eventType,
+    visitor_hash: visitorHash,
+    visit_session_id: cleanSessionId,
+    created_at: new Date().toISOString(),
+  };
+
+  const { error: insertErr } = await client.from(EVENTS_TABLE).insert(eventRow);
+  if (insertErr) {
+    if (isMissingTableError(insertErr)) {
+      return {
+        ok: true,
+        recorded: false,
+        duplicate: false,
+        destinationUrl: resolved.destinationUrl,
+      };
+    }
+    throw new Error(formatDbError(insertErr, 'Failed to store redirect event.'));
+  }
+
+  if (eventType === 'destination_click' && resolved.kind === 'link' && resolved.link?.id) {
+    const { count, error: countErr } = await client
+      .from(EVENTS_TABLE)
+      .select('id', { count: 'exact', head: true })
+      .eq('link_id', resolved.link.id)
+      .eq('event_type', 'destination_click');
+
+    const nextClickCount =
+      !countErr && typeof count === 'number'
+        ? count
+        : Number(resolved.link.click_count || 0) + 1;
+
+    await client
+      .from(LINKS_TABLE)
+      .update({ click_count: nextClickCount })
+      .eq('id', resolved.link.id)
+      .eq('page_id', resolved.page.id);
+  }
+
+  return {
+    ok: true,
+    recorded: true,
+    duplicate: false,
+    destinationUrl: resolved.destinationUrl,
+  };
 }

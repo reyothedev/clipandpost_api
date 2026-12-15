@@ -12,9 +12,17 @@ import {
   getPublicPage,
   trackPublicView,
   trackPublicClick,
+  getPublicRedirectMeta,
+  trackPublicRedirectVisit,
+  continuePublicRedirect,
 } from '../controllers/linkInBio.controller.js';
 
 const router = Router();
+
+// Public promotional redirect endpoints (no auth required)
+router.get('/public/redirect/:token', getPublicRedirectMeta);
+router.post('/public/redirect/:token/visit', trackPublicRedirectVisit);
+router.post('/public/redirect/:token/continue', continuePublicRedirect);
 
 // Public visitor endpoints (no auth required)
 router.get('/public/:slug', getPublicPage);

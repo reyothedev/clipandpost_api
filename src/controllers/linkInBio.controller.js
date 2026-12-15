@@ -1,3 +1,5 @@
+import crypto from 'crypto';
+import { config } from '../config/env.js';
 import {
   listUserPages,
   getOwnedPageById,
@@ -8,6 +10,12 @@ import {
   getPublicPageBySlug,
   recordPublicPageView,
   recordPublicLinkClick,
+  resolvePublicRedirectByToken,
+  recordRedirectEvent,
+  generatePublicToken,
+  isValidPublicToken,
+  isValidHttpUrl,
+  isInternalOrClipAndPostUrl,
 } from '../services/supabase/linkInBioDb.service.js';
 import {
   buildLinkBioAssetKey,
@@ -31,13 +39,42 @@ const VALID_SOCIAL_PLATFORMS = new Set([
   'email',
 ]);
 
-function isValidHttpUrl(raw) {
-  try {
-    const u = new URL(String(raw || '').trim());
-    return u.protocol === 'http:' || u.protocol === 'https:';
-  } catch {
-    return false;
-  }
+const SOCIAL_META_MAP = {
+  instagram: { label: 'Instagram', iconName: 'instagram' },
+  youtube: { label: 'YouTube', iconName: 'video' },
+  tiktok: { label: 'TikTok', iconName: 'film' },
+  x: { label: 'X / Twitter', iconName: 'atSign' },
+  linkedin: { label: 'LinkedIn', iconName: 'users' },
+  website: { label: 'Website', iconName: 'globe' },
+  email: { label: 'Email', iconName: 'mail' },
+};
+
+function buildVisitorHash(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '')
+    .split(',')[0]
+    .trim();
+  const ip = forwarded || req.ip || 'unknown';
+  const ua = String(req.headers['user-agent'] || '');
+  const dayKey = new Date().toISOString().slice(0, 10);
+  const secret =
+    config.tokenEncryptionKey || config.supabase.serviceRoleKey || 'clipandpost_visitor_salt';
+
+  return crypto
+    .createHmac('sha256', String(secret))
+    .update(`${dayKey}|${ip}|${ua}`)
+    .digest('hex')
+    .slice(0, 32);
+}
+
+function isPrefetchRequest(req) {
+  const secPurpose = String(req.headers['sec-purpose'] || '').toLowerCase();
+  const purpose = String(req.headers.purpose || '').toLowerCase();
+  return (
+    secPurpose.includes('prefetch') ||
+    purpose.includes('prefetch') ||
+    Boolean(req.headers['x-middleware-prefetch']) ||
+    Boolean(req.headers['next-router-prefetch'])
+  );
 }
 
 function normalizeTheme(raw) {
@@ -86,6 +123,7 @@ function normalizeAndValidateSocialLinks(rawList) {
       id: String(item.id || `soc_${platform}_${items.length}`),
       platform,
       url: withProto,
+      publicToken: isValidPublicToken(item.publicToken) ? item.publicToken : generatePublicToken(),
     });
   }
   return { valid: true, items };
@@ -98,6 +136,7 @@ function normalizeAndValidateLinks(rawLinks, { requireComplete = false } = {}) {
     const item = rawLinks[i];
     if (!item || typeof item !== 'object') continue;
     const title = String(item.title || '').trim();
+    const description = String(item.description || '').trim().slice(0, 240);
     const rawUrl = String(item.url || '').trim();
     const enabled = item.enabled !== false;
 
@@ -114,7 +153,9 @@ function normalizeAndValidateLinks(rawLinks, { requireComplete = false } = {}) {
     items.push({
       id: item.id,
       title,
+      description: description || null,
       url: normalizedUrl,
+      publicToken: isValidPublicToken(item.publicToken) ? item.publicToken : undefined,
       iconName: item.iconName ? String(item.iconName).trim() : null,
       thumbnailKey: item.thumbnailKey ? String(item.thumbnailKey).trim() : null,
       thumbnailUrl: item.thumbnailUrl ? String(item.thumbnailUrl).trim() : null,
@@ -130,6 +171,30 @@ async function resolveSignedAssetUrl(key, fallbackUrl = null) {
   return signed?.success && signed.url ? signed.url : fallbackUrl || null;
 }
 
+function mapPublicSocialLinks(rawSocialLinks) {
+  const list = Array.isArray(rawSocialLinks) ? rawSocialLinks : [];
+  return list
+    .filter((item) => item && typeof item === 'object' && String(item.url || '').trim())
+    .map((item) => {
+      const platform = VALID_SOCIAL_PLATFORMS.has(item.platform) ? item.platform : 'website';
+      const url = String(item.url || '').trim();
+      const isDirect =
+        platform === 'email' ||
+        /^mailto:/i.test(url) ||
+        !isValidHttpUrl(url) ||
+        isInternalOrClipAndPostUrl(url) ||
+        !isValidPublicToken(item.publicToken);
+
+      return {
+        publicToken: item.publicToken || null,
+        platform,
+        useInterstitial: !isDirect,
+        redirectPath: !isDirect ? `/go/${encodeURIComponent(item.publicToken)}` : null,
+        url: isDirect ? url : null,
+      };
+    });
+}
+
 async function mapPageResponse(row, { isPublic = false } = {}) {
   const profileImageUrl = await resolveSignedAssetUrl(
     row.profile_image_key,
@@ -138,24 +203,77 @@ async function mapPageResponse(row, { isPublic = false } = {}) {
   const links = await Promise.all(
     (row.links || []).map(async (link) => {
       const thumbUrl = await resolveSignedAssetUrl(link.thumbnail_key, link.thumbnail_url);
-      const base = {
+
+      if (isPublic) {
+        const useInterstitial =
+          isValidHttpUrl(link.url) &&
+          !isInternalOrClipAndPostUrl(link.url) &&
+          isValidPublicToken(link.public_token);
+
+        return {
+          publicToken: link.public_token || null,
+          title: link.title,
+          description: link.description || '',
+          iconName: link.icon_name || null,
+          thumbnailUrl: thumbUrl,
+          enabled: link.enabled !== false,
+          sortOrder: Number(link.sort_order || 0),
+          useInterstitial,
+          redirectPath: useInterstitial ? `/go/${encodeURIComponent(link.public_token)}` : null,
+          url: useInterstitial ? null : link.url,
+        };
+      }
+
+      const redirectVisits = Number(link.redirect_visits || 0);
+      const continueClicks = Number(link.continue_clicks || 0);
+
+      return {
         id: link.id,
+        publicToken: link.public_token || null,
         title: link.title,
+        description: link.description || '',
         url: link.url,
         iconName: link.icon_name || null,
         thumbnailUrl: thumbUrl,
+        thumbnailKey: link.thumbnail_key || null,
         enabled: link.enabled !== false,
         sortOrder: Number(link.sort_order || 0),
+        redirectVisits,
+        continueClicks,
+        clickCount: continueClicks,
       };
-      if (!isPublic) {
-        base.thumbnailKey = link.thumbnail_key || null;
-        base.clickCount = Number(link.click_count || 0);
-      }
-      return base;
     })
   );
 
-  const basePage = {
+  if (isPublic) {
+    return {
+      slug: row.slug,
+      displayName: row.display_name || '',
+      username: row.username || '',
+      bio: row.bio || '',
+      verifiedBadge: Boolean(row.verified_badge),
+      profileImageUrl,
+      theme: normalizeTheme(row.theme),
+      socialLinks: mapPublicSocialLinks(row.social_links),
+      status: row.status || 'draft',
+      links,
+    };
+  }
+
+  const promotionalVisits = Number(row.analytics?.promotionalVisits || 0);
+  const continueClicks = Number(row.analytics?.continueClicks || 0);
+  const socialLinks = Array.isArray(row.social_links) ? row.social_links : [];
+  const socialAnalytics = socialLinks
+    .filter((s) => s?.publicToken && row.analytics?.socialCounts?.[s.publicToken])
+    .map((s) => ({
+      publicToken: s.publicToken,
+      platform: s.platform,
+      label: SOCIAL_META_MAP[s.platform]?.label || s.platform,
+      redirectVisits: Number(row.analytics.socialCounts[s.publicToken]?.redirectVisits || 0),
+      continueClicks: Number(row.analytics.socialCounts[s.publicToken]?.continueClicks || 0),
+    }));
+
+  return {
     id: row.id,
     slug: row.slug,
     displayName: row.display_name || '',
@@ -163,24 +281,24 @@ async function mapPageResponse(row, { isPublic = false } = {}) {
     bio: row.bio || '',
     verifiedBadge: Boolean(row.verified_badge),
     profileImageUrl,
+    profileImageKey: row.profile_image_key || null,
     theme: normalizeTheme(row.theme),
-    socialLinks: Array.isArray(row.social_links) ? row.social_links : [],
+    socialLinks,
     status: row.status || 'draft',
     links,
+    instagramAccountId: row.instagram_account_id || '',
+    viewCount: Number(row.view_count || 0),
+    totalClicks: continueClicks,
+    analytics: {
+      promotionalVisits,
+      continueClicks,
+      hasEvents: Boolean(row.analytics?.hasEvents),
+      socialLinks: socialAnalytics,
+    },
+    publishedAt: row.published_at || null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
-
-  if (!isPublic) {
-    const totalClicks = links.reduce((sum, l) => sum + Number(l.clickCount || 0), 0);
-    basePage.instagramAccountId = row.instagram_account_id || '';
-    basePage.profileImageKey = row.profile_image_key || null;
-    basePage.viewCount = Number(row.view_count || 0);
-    basePage.totalClicks = totalClicks;
-    basePage.publishedAt = row.published_at || null;
-    basePage.createdAt = row.created_at;
-    basePage.updatedAt = row.updated_at;
-  }
-
-  return basePage;
 }
 
 export const listPages = async (req, res, next) => {
@@ -437,6 +555,9 @@ export const getPublicPage = async (req, res, next) => {
 
 export const trackPublicView = async (req, res, next) => {
   try {
+    if (isPrefetchRequest(req)) {
+      return res.json({ success: true, recorded: false });
+    }
     await recordPublicPageView(req.params.slug);
     return res.json({ success: true });
   } catch (err) {
@@ -451,6 +572,134 @@ export const trackPublicClick = async (req, res, next) => {
       return res.status(404).json({ success: false, error: 'Link not found.' });
     }
     return res.json({ success: true, ...tracked });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const getPublicRedirectMeta = async (req, res, next) => {
+  try {
+    const resolved = await resolvePublicRedirectByToken(req.params.token);
+    if (!resolved.found) {
+      const reason = resolved.reason || 'NOT_FOUND';
+      const errorMap = {
+        UNPUBLISHED: 'This creator page is currently unpublished.',
+        DISABLED: 'This link is currently disabled by the creator.',
+        INVALID_URL: 'This link destination is unavailable or invalid.',
+        NOT_FOUND: 'This link could not be found or may have been removed.',
+      };
+      return res.status(404).json({
+        success: false,
+        reason,
+        error: errorMap[reason] || errorMap.NOT_FOUND,
+      });
+    }
+
+    const profileImageUrl = await resolveSignedAssetUrl(
+      resolved.page.profile_image_key,
+      resolved.page.profile_image_url
+    );
+
+    let thumbnailUrl = null;
+    let title = '';
+    let description = '';
+    let iconName = null;
+    let platform = null;
+
+    if (resolved.kind === 'link') {
+      thumbnailUrl = await resolveSignedAssetUrl(
+        resolved.link.thumbnail_key,
+        resolved.link.thumbnail_url
+      );
+      title = resolved.link.title;
+      description = resolved.link.description || '';
+      iconName = resolved.link.icon_name || 'externalLink';
+    } else {
+      platform = resolved.socialItem.platform;
+      const meta = SOCIAL_META_MAP[platform] || SOCIAL_META_MAP.website;
+      title = `${meta.label} Profile`;
+      description = '';
+      iconName = meta.iconName;
+    }
+
+    return res.json({
+      success: true,
+      link: {
+        publicToken: resolved.publicToken,
+        kind: resolved.kind,
+        platform,
+        title,
+        description,
+        iconName,
+        thumbnailUrl,
+        creator: {
+          slug: resolved.page.slug,
+          displayName: resolved.page.display_name || '',
+          username: resolved.page.username || '',
+          profileImageUrl,
+          verifiedBadge: Boolean(resolved.page.verified_badge),
+        },
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const trackPublicRedirectVisit = async (req, res, next) => {
+  try {
+    if (isPrefetchRequest(req)) {
+      return res.json({ success: true, recorded: false, duplicate: false });
+    }
+
+    const result = await recordRedirectEvent({
+      token: req.params.token,
+      eventType: 'redirect_visit',
+      visitorHash: buildVisitorHash(req),
+      visitSessionId: req.body?.visitSessionId,
+    });
+
+    if (!result.ok) {
+      return res.status(404).json({
+        success: false,
+        reason: result.reason || 'NOT_FOUND',
+        error: 'This link is no longer available.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      recorded: Boolean(result.recorded),
+      duplicate: Boolean(result.duplicate),
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const continuePublicRedirect = async (req, res, next) => {
+  try {
+    const result = await recordRedirectEvent({
+      token: req.params.token,
+      eventType: 'destination_click',
+      visitorHash: buildVisitorHash(req),
+      visitSessionId: req.body?.visitSessionId,
+    });
+
+    if (!result.ok || !result.destinationUrl) {
+      return res.status(404).json({
+        success: false,
+        reason: result.reason || 'NOT_FOUND',
+        error: 'This link is no longer available.',
+      });
+    }
+
+    return res.json({
+      success: true,
+      destinationUrl: result.destinationUrl,
+      recorded: Boolean(result.recorded),
+      duplicate: Boolean(result.duplicate),
+    });
   } catch (err) {
     return next(err);
   }
