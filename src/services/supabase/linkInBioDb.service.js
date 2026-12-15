@@ -5,6 +5,8 @@ import { getSupabaseAdminClient as getSupabaseClient, isSupabaseConfigured } fro
 const PAGES_TABLE = 'link_in_bio_pages';
 const LINKS_TABLE = 'link_in_bio_links';
 const EVENTS_TABLE = 'link_in_bio_events';
+const AUTOMATIONS_TABLE = 'dm_automations';
+const AUTOMATION_REDIRECT_EVENTS_TABLE = 'dm_automation_redirect_events';
 
 const VISIT_DEDUPE_WINDOW_MS = 30 * 1000;
 const CLICK_DEDUPE_WINDOW_MS = 15 * 1000;
@@ -677,27 +679,60 @@ export async function resolvePublicRedirectByToken(rawToken) {
   if (socialErr) throw new Error(formatDbError(socialErr, 'Failed to resolve social redirect link.'));
 
   const socialPage = Array.isArray(socialPages) ? socialPages[0] : null;
-  if (!socialPage) return { found: false, reason: 'NOT_FOUND' };
+  if (socialPage) {
+    const socialItem = (Array.isArray(socialPage.social_links) ? socialPage.social_links : []).find(
+      (s) => s?.publicToken === token
+    );
 
-  const socialItem = (Array.isArray(socialPage.social_links) ? socialPage.social_links : []).find(
-    (s) => s?.publicToken === token
-  );
+    if (!socialItem || socialItem.platform === 'email') {
+      return { found: false, reason: 'NOT_FOUND' };
+    }
 
-  if (!socialItem || socialItem.platform === 'email') {
-    return { found: false, reason: 'NOT_FOUND' };
+    const destinationUrl = String(socialItem.url || '').trim();
+    if (!isValidHttpUrl(destinationUrl) || isRedirectLoopUrl(destinationUrl)) {
+      return { found: false, reason: 'INVALID_URL' };
+    }
+
+    return {
+      found: true,
+      kind: 'social',
+      publicToken: token,
+      page: socialPage,
+      socialItem,
+      destinationUrl,
+    };
   }
 
-  const destinationUrl = String(socialItem.url || '').trim();
+  const { data: automation, error: autoErr } = await client
+    .from(AUTOMATIONS_TABLE)
+    .select('*')
+    .eq('public_token', token)
+    .maybeSingle();
+
+  if (autoErr) {
+    const msg = String(autoErr.message || '').toLowerCase();
+    if (autoErr.code === '42703' || isMissingTableError(autoErr) || msg.includes('public_token')) {
+      return { found: false, reason: 'NOT_FOUND' };
+    }
+    throw new Error(formatDbError(autoErr, 'Failed to resolve automation redirect link.'));
+  }
+
+  if (!automation) return { found: false, reason: 'NOT_FOUND' };
+  if (automation.status !== 'active') return { found: false, reason: 'DISABLED' };
+
+  const destinationUrl =
+    String(automation.button_url || '').trim() ||
+    String(automation.trigger_config?.followGate?.gatedButtonUrl || '').trim();
+
   if (!isValidHttpUrl(destinationUrl) || isRedirectLoopUrl(destinationUrl)) {
     return { found: false, reason: 'INVALID_URL' };
   }
 
   return {
     found: true,
-    kind: 'social',
-    publicToken: token,
-    page: socialPage,
-    socialItem,
+    kind: 'automation',
+    publicToken: automation.public_token,
+    automation,
     destinationUrl,
   };
 }
@@ -718,6 +753,8 @@ export async function recordRedirectEvent({
   }
 
   const client = getSupabaseClient();
+  const isAutomation = resolved.kind === 'automation';
+  const targetEventsTable = isAutomation ? AUTOMATION_REDIRECT_EVENTS_TABLE : EVENTS_TABLE;
   const cleanSessionId =
     typeof visitSessionId === 'string' && visitSessionId.trim()
       ? visitSessionId.trim().slice(0, 100)
@@ -725,7 +762,7 @@ export async function recordRedirectEvent({
 
   if (cleanSessionId) {
     const { data: existingBySession, error: sessionLookupErr } = await client
-      .from(EVENTS_TABLE)
+      .from(targetEventsTable)
       .select('id')
       .eq('public_token', resolved.publicToken)
       .eq('event_type', eventType)
@@ -758,7 +795,7 @@ export async function recordRedirectEvent({
   const windowStartIso = new Date(Date.now() - dedupeMs).toISOString();
 
   const { data: recentByVisitor, error: visitorLookupErr } = await client
-    .from(EVENTS_TABLE)
+    .from(targetEventsTable)
     .select('id')
     .eq('public_token', resolved.publicToken)
     .eq('event_type', eventType)
@@ -787,20 +824,31 @@ export async function recordRedirectEvent({
     };
   }
 
-  const eventRow = {
-    id: `lbe_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
-    page_id: resolved.page.id,
-    link_id: resolved.kind === 'link' ? resolved.link.id : null,
-    user_id: resolved.page.user_id,
-    public_token: resolved.publicToken,
-    link_kind: resolved.kind,
-    event_type: eventType,
-    visitor_hash: visitorHash,
-    visit_session_id: cleanSessionId,
-    created_at: new Date().toISOString(),
-  };
+  const eventRow = isAutomation
+    ? {
+        id: `dme_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        automation_id: resolved.automation.id,
+        user_id: resolved.automation.user_id,
+        public_token: resolved.publicToken,
+        event_type: eventType,
+        visitor_hash: visitorHash,
+        visit_session_id: cleanSessionId,
+        created_at: new Date().toISOString(),
+      }
+    : {
+        id: `lbe_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        page_id: resolved.page.id,
+        link_id: resolved.kind === 'link' ? resolved.link.id : null,
+        user_id: resolved.page.user_id,
+        public_token: resolved.publicToken,
+        link_kind: resolved.kind,
+        event_type: eventType,
+        visitor_hash: visitorHash,
+        visit_session_id: cleanSessionId,
+        created_at: new Date().toISOString(),
+      };
 
-  const { error: insertErr } = await client.from(EVENTS_TABLE).insert(eventRow);
+  const { error: insertErr } = await client.from(targetEventsTable).insert(eventRow);
   if (insertErr) {
     if (isMissingTableError(insertErr)) {
       return {
@@ -813,7 +861,7 @@ export async function recordRedirectEvent({
     throw new Error(formatDbError(insertErr, 'Failed to store redirect event.'));
   }
 
-  if (eventType === 'destination_click' && resolved.kind === 'link' && resolved.link?.id) {
+  if (!isAutomation && eventType === 'destination_click' && resolved.kind === 'link' && resolved.link?.id) {
     const { count, error: countErr } = await client
       .from(EVENTS_TABLE)
       .select('id', { count: 'exact', head: true })

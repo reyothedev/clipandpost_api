@@ -7,6 +7,10 @@ import {
   deleteAutomationRecord,
 } from '../services/supabase/automationsDb.service.js';
 import {
+  generatePublicToken,
+  isValidPublicToken,
+} from '../services/supabase/linkInBioDb.service.js';
+import {
   checkFollowGateCapability,
   ensureInstagramWebhookSubscription,
 } from '../services/automations/followGate.service.js';
@@ -75,6 +79,11 @@ const mapAutomationRow = (row) => {
     status: row.status,
     conversationsCount: row.conversations_count || 0,
     repliesCount: row.replies_count || 0,
+    analytics: {
+      promotionalVisits: Number(row.redirect_analytics?.promotionalVisits || 0),
+      accessClicks: Number(row.redirect_analytics?.accessClicks || 0),
+      hasEvents: Boolean(row.redirect_analytics?.hasEvents),
+    },
     lastActivityAt: row.last_activity_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -271,6 +280,7 @@ export const createAutomation = async (req, res) => {
       reply_message: String(replyMessage || '').trim(),
       button_label: String(buttonLabel || '').trim() || null,
       button_url: String(buttonUrl || '').trim() || null,
+      public_token: generatePublicToken(),
       status: VALID_STATUSES.has(status) ? status : 'draft',
       last_activity_at: now,
       created_at: now,
@@ -366,6 +376,9 @@ export const updateAutomation = async (req, res) => {
       reply_message: String(merged.replyMessage || '').trim(),
       button_label: String(merged.buttonLabel || '').trim() || null,
       button_url: String(merged.buttonUrl || '').trim() || null,
+      public_token: isValidPublicToken(existing.public_token)
+        ? existing.public_token
+        : generatePublicToken(),
       status: merged.status,
       last_activity_at: new Date().toISOString(),
     };

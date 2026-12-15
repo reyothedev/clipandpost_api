@@ -595,6 +595,37 @@ export const getPublicRedirectMeta = async (req, res, next) => {
       });
     }
 
+    if (resolved.kind === 'automation') {
+      const auto = resolved.automation;
+      const cleanHandle = String(auto.instagram_username || '').replace(/^@+/, '').trim();
+      const labelTitle =
+        String(auto.button_label || '').trim() ||
+        String(auto.trigger_config?.followGate?.gatedButtonLabel || '').trim() ||
+        'Requested Resource';
+
+      return res.json({
+        success: true,
+        link: {
+          publicToken: resolved.publicToken,
+          kind: 'automation',
+          platform: 'instagram',
+          title: labelTitle,
+          description: '',
+          iconName: 'externalLink',
+          thumbnailUrl: null,
+          creator: cleanHandle
+            ? {
+                slug: null,
+                displayName: `@${cleanHandle}`,
+                username: cleanHandle,
+                profileImageUrl: null,
+                verifiedBadge: false,
+              }
+            : null,
+        },
+      });
+    }
+
     const profileImageUrl = await resolveSignedAssetUrl(
       resolved.page.profile_image_key,
       resolved.page.profile_image_url

@@ -20,6 +20,7 @@ import {
   findActiveAutomationsByTrigger,
   getAutomationByIdForWebhook,
 } from '../supabase/followGateDb.service.js';
+import { ensureAutomationPublicToken } from '../supabase/automationsDb.service.js';
 import {
   upsertAudienceContact,
   claimSingleUseCouponCode,
@@ -132,6 +133,8 @@ async function deliverVerifiedGatedReward({
         igUsername,
       }).catch(() => null)
     : null;
+
+  await ensureAutomationPublicToken(automation).catch(() => null);
 
   const successMessage = buildGatedSuccessPayload({
     automation,
@@ -499,6 +502,7 @@ export async function processCommentFollowGate({
   });
 
   if (!matched?.trigger_config?.followGate?.enabled) {
+    await ensureAutomationPublicToken(matched).catch(() => null);
     const commentReplyText = pickCommentReplyText(matched);
     const commentReplyRes = commentReplyText
       ? await replyToComment({
@@ -714,6 +718,7 @@ export async function processKeywordDmWebhook({
   });
 
   if (!matched?.trigger_config?.followGate?.enabled) {
+    await ensureAutomationPublicToken(matched).catch(() => null);
     const standardPayload = buildStandardReplyPayload({ automation: matched });
     const sendRes = await sendDm({
       igAccountId: instagramAccountId,

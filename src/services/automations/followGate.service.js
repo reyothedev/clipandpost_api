@@ -1,5 +1,11 @@
 import { config } from '../../config/env.js';
 import { getConnectedInstagramAccountWithToken } from '../supabase/db.service.js';
+import {
+  isValidPublicToken,
+  isValidHttpUrl,
+  isInternalOrClipAndPostUrl,
+  isRedirectLoopUrl,
+} from '../supabase/linkInBioDb.service.js';
 
 const MESSAGING_SCOPES = ['instagram_business_manage_messages', 'instagram_manage_messages'];
 export const FOLLOW_GATE_UNLOCK_PREFIX = 'FOLLOW_GATE_UNLOCK:';
@@ -242,7 +248,23 @@ export function buildEmailPromptPayload({ automation }) {
   return { text };
 }
 
-export function buildGatedSuccessPayload({ automation, couponCode = null }) {
+export function buildAutomationPromotionalUrl({ automation, rawUrl }) {
+  const cleaned = String(rawUrl || '').trim();
+  if (!cleaned || !isValidHttpUrl(cleaned)) return '';
+  if (isInternalOrClipAndPostUrl(cleaned) || isRedirectLoopUrl(cleaned)) {
+    return cleaned;
+  }
+
+  const token = automation?.public_token || automation?.publicToken || '';
+  if (!isValidPublicToken(token)) {
+    return cleaned;
+  }
+
+  const baseUrl = String(config.frontendUrl || 'http://localhost:3000').replace(/\/+$/, '');
+  return `${baseUrl}/go/${encodeURIComponent(token)}`;
+}
+
+export function buildGatedSuccessPayload({ automation, couponCode = null, promotionalUrl = null }) {
   const followGate = automation?.followGate || automation?.trigger_config?.followGate || {};
   const codeLine = couponCode ? `Your personal code: ${couponCode}` : '';
   const parts = [
@@ -251,9 +273,10 @@ export function buildGatedSuccessPayload({ automation, couponCode = null }) {
     codeLine,
   ].filter(Boolean);
   const text = parts.join('\n\n') || 'Thanks for following!';
-  const url =
+  const rawUrl =
     String(automation?.button_url ?? automation?.buttonUrl ?? '').trim() ||
     String(followGate.gatedButtonUrl || '').trim();
+  const url = promotionalUrl || buildAutomationPromotionalUrl({ automation, rawUrl });
   const label =
     String(automation?.button_label ?? automation?.buttonLabel ?? '').trim() ||
     String(followGate.gatedButtonLabel || '').trim() ||
@@ -281,12 +304,13 @@ export function buildGatedSuccessPayload({ automation, couponCode = null }) {
   return { text };
 }
 
-export function buildStandardReplyPayload({ automation }) {
+export function buildStandardReplyPayload({ automation, promotionalUrl = null }) {
   const text =
     String(automation?.reply_message ?? automation?.replyMessage ?? '').trim() ||
     'Thanks for reaching out!';
   const label = String(automation?.button_label ?? automation?.buttonLabel ?? '').trim();
-  const url = String(automation?.button_url ?? automation?.buttonUrl ?? '').trim();
+  const rawUrl = String(automation?.button_url ?? automation?.buttonUrl ?? '').trim();
+  const url = promotionalUrl || buildAutomationPromotionalUrl({ automation, rawUrl });
 
   if (label && url) {
     return {
